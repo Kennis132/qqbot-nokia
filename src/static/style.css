@@ -1,0 +1,27 @@
+body{width:234px;margin:0 auto;padding:3px;background:#fff;color:#000;font-size:14px;word-wrap:break-word}
+a{color:#0044aa;text-decoration:none}
+.hd{border-bottom:2px solid #000;padding:2px 0;font-weight:bold;font-size:15px}
+.bar{border-bottom:1px solid #ccc;padding:3px 0;font-size:12px;color:#555}
+.nav{text-align:center;padding:6px 0;font-size:13px}
+.nb{display:inline-block;padding:2px 6px;border:1px solid #999;margin:1px;font-size:13px}
+.row{border-bottom:1px solid #ddd;padding:4px 0;font-size:13px}
+.row .n{font-weight:bold}
+.t{color:#666;font-size:12px}
+.un{color:#c00;font-weight:bold}
+.msg{border-bottom:1px solid #eee;padding:3px 0;font-size:13px}
+.msg .who{color:#222;font-weight:bold;font-size:12px}
+.msg .tm{color:#999;font-size:11px}
+.me{color:#004488}
+.dim{color:#999;font-size:11px}
+.sec{border-top:1px solid #ccc;margin:5px 0;padding:3px 0;background:#eee}
+form{margin:5px 0}
+input.txt{width:168px;font-size:13px;border:1px solid #999;padding:2px}
+input.btn{font-size:13px}
+.err{border:1px solid #c00;padding:4px;margin:5px 0;color:#900}
+.ok{border:1px solid #090;padding:4px;margin:5px 0}
+pre{white-space:pre-wrap;word-wrap:break-word;font-size:13px;margin:2px 0}
+.tx{font-size:13px;margin:2px 0}
+img.em{border:0;vertical-align:middle;margin:0 1px}
+img.pic{border:1px solid #ccc;display:block;margin:3px 0}
+.ep{display:inline-block;margin:1px;padding:1px;border:1px solid #ddd}
+.st{display:inline-block;margin:2px;padding:1px;border:1px solid #ccc}

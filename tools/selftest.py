@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""bot-nokia 离线自检。
+
+设计原则（沿用 qq-nokia 的教训）
+------------------------------
+1. **不用真凭据、不联网**：mock 同时提供 HTTP API 与一个真的 WebSocket 服务端，
+   所以 botws 的握手/掩码/心跳/事件分发全部能在离线状态下跑到。
+2. **每个断言都验"边界"**：不只测正常路径，错误码、超窗口、重复 seq、
+   去重、坏 JSON 全部要覆盖。
+3. 临时目录放在系统 TEMP（那里允许真删），不污染项目 data/。
+
+    python tools/selftest.py [-v]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+SRC = ROOT / "src"
+sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(HERE))
+
+import app                                            # noqa: E402
+import botapi                                         # noqa: E402
+import botws                                          # noqa: E402
+import compat                                         # noqa: E402
+import config                                         # noqa: E402
+import events                                         # noqa: E402
+import mock_bot                                       # noqa: E402
+import render                                         # noqa: E402
+from operamini_probe import OPERA_MINI_UA, audit       # noqa: E402
+from store import Store                               # noqa: E402
+
+VERBOSE = "-v" in sys.argv
+RESULTS: list[tuple[bool, str, str]] = []
+PAGES: list[tuple[str, bytes]] = []
+
+
+def ok(name: str) -> None:
+    RESULTS.append((True, name, ""))
+    print("  [ok  ] %s" % name)
+
+
+def bad(name: str, detail: str = "") -> None:
+    RESULTS.append((False, name, detail))
+    print("  [失败] %s  %s" % (name, detail))
+
+
+def check(name: str, cond, detail: str = "") -> bool:
+    if cond:
+        ok(name)
+    else:
+        bad(name, detail)
+    return bool(cond)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+def request(method: str, url: str, data=None, ctype: str = "",
+            timeout: float = 15.0):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    headers = {"User-Agent": OPERA_MINI_UA,
+               "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+    body = None
+    if data is not None:
+        body = data if isinstance(data, bytes) else str(data).encode()
+        headers["Content-Type"] = ctype or "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+    except Exception as exc:                              # noqa: BLE001
+        return -1, {}, (type(exc).__name__ + ": " + str(exc)).encode()
+
+
+def form(**kw) -> str:
+    return urllib.parse.urlencode(kw)
+
+
+def txt(body: bytes) -> str:
+    return body.decode("utf-8", "replace")
+
+
+def audit_page(label: str, body: bytes, budget: int) -> None:
+    """体积 + Opera Mini 禁用清单 + 裸 & + 无 JS。"""
+    PAGES.append((label, body))
+    html = txt(body)
+    check("%s · 体积 < %dKB" % (label, budget // 1024),
+          len(body) < budget, "%d 字节" % len(body))
+    violations = [f for f in audit(html) if f[0] == "违规"]
+    check("%s · Opera Mini 0 违规" % label, not violations,
+          "; ".join("%s(第%d行)" % (f[1], f[2]) for f in violations))
+    check("%s · 无 script" % label, "<script" not in html.lower())
+    check("%s · CSS 内联 234px" % label,
+          "width:234px" in html and "<style>" in html)
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="botnokia-selftest-"))
+    print("=" * 66)
+    print("bot-nokia 离线自检")
+    print("=" * 66)
+    print("临时目录：%s" % tmp)
+
+    # ---------------- mock：HTTP + WS
+    state = mock_bot.MockState()
+    ws_srv = mock_bot.make_ws_server(0, state)
+    ws_port = ws_srv.server_address[1]
+    http_srv = mock_bot.make_server(0, state)
+    http_srv.ws_port = ws_port                             # type: ignore[attr-defined]
+    http_port = http_srv.server_address[1]
+    mock_bot.serve_in_thread(ws_srv)
+    mock_bot.serve_in_thread(http_srv)
+    BASE_API = "http://127.0.0.1:%d" % http_port
+
+    cfg = config.load()
+    cfg.update({
+        "appid": mock_bot.APPID,
+        "secret": mock_bot.SECRET,
+        "api_base": BASE_API,
+        "api_base_fallback": BASE_API,
+        "token_url": BASE_API + "/app/getAppAccessToken",
+        "access_code": "selftest-code-9527",
+        "intents": 33554432,
+        "ws_enabled": True,
+        "api_timeout": 5,
+        "data_dir": str(tmp),
+        "page_size": 12,
+        "list_size": 10,
+        "message_limit": 500,
+        "max_page_bytes": 15360,
+        "reply_window_group": 300,
+        "reply_window_c2c": 3600,
+        "emoji_px": 20,
+        "emoji_per_msg": 8,
+        "emoji_per_page": 32,
+        "images_per_page": 6,
+        "sticker_px": 128,
+        "auto_refresh_sec": 45,
+        "auto_refresh_list_sec": 60,
+    })
+    st = Store(tmp / "bot.db")
+    api = botapi.BotAPI(cfg)
+    srv = app.make_server("127.0.0.1", 0, cfg, st, api)
+    port = srv.server_address[1]
+    import threading
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    time.sleep(0.15)
+
+    BASE = "http://127.0.0.1:%d" % port
+    CODE = cfg["access_code"]
+    TOKEN = app.AUTH_TOKEN
+    Q = "?t=" + TOKEN
+
+    # ============================================================ A 凭据
+    print("\n[A] 凭据与配置")
+    tok = api.token()
+    check("取到 access_token", tok == mock_bot.TOKEN, tok[:12])
+    check("token 有缓存（第二次不再请求）",
+          api.token() == tok and state.api_calls.count(
+              "POST /app/getAppAccessToken") == 1,
+          str(state.api_calls))
+    bad_cfg = dict(cfg, secret="wrong-secret")
+    bad_api = botapi.BotAPI(bad_cfg)
+    check("错误 secret → 返回可读中文",
+          bad_api.token() == "" and "AppID" in bad_api.last_error,
+          bad_api.last_error)
+    check("错误 secret 不会被误判成功（平台用 200 返回错误体）",
+          bad_api.token() == "")
+    check("has_credentials 正确", config.has_credentials(cfg)
+          and not config.has_credentials(dict(cfg, secret="")))
+
+    # ============================================================ B HTTP API
+    print("\n[B] 发送与媒体")
+    ok1, mid1, err1 = api.send_text("c2c", "USER_A", "主动消息")
+    check("主动消息发送成功", ok1 and mid1.startswith("MSG"), err1)
+    check("主动消息不带 msg_id",
+          "msg_id" not in state.sent[-1]["params"], str(state.sent[-1]["params"]))
+    ok2, mid2, err2 = api.send_text("group", "GROUP_A", "被动回复",
+                                    msg_id="IN_MSG_1", msg_seq=3)
+    check("被动回复带 msg_id 与 msg_seq",
+          ok2 and state.sent[-1]["params"].get("msg_id") == "IN_MSG_1"
+          and state.sent[-1]["params"].get("msg_seq") == 3,
+          str(state.sent[-1]["params"]))
+    check("单聊与群聊路径不同",
+          "/v2/users/" in state.sent[-2]["path"]
+          and "/v2/groups/" in state.sent[-1]["path"],
+          state.sent[-1]["path"])
+    ok3, info, err3 = api.upload_media("c2c", "USER_A", b"\xff\xd8" + b"x" * 100)
+    check("上传媒体换到 file_info", ok3 and info.startswith("FILEINFO"), err3)
+    check("上传用 base64 file_data",
+          "file_data" in state.uploads[-1] and state.uploads[-1].get("file_type") == 1)
+    ok4, _mid4, err4 = api.send_media("c2c", "USER_A", info, msg_id="IN_MSG_2", msg_seq=1)
+    check("媒体以 msg_type=7 发出",
+          ok4 and state.sent[-1]["params"].get("msg_type") == 7, err4)
+    check("媒体消息带 media.file_info",
+          (state.sent[-1]["params"].get("media") or {}).get("file_info") == info)
+
+    state.mode["send_fail"] = True
+    ok5, _m, err5 = api.send_text("c2c", "USER_A", "x")
+    check("超窗口错误翻成中文", not ok5 and "时间窗" in err5, err5)
+    state.mode.clear()                                   # 必须清干净，否则下一个用例被它盖住
+    state.mode["dup_seq"] = True
+    ok6, _m, err6 = api.send_text("c2c", "USER_A", "x", msg_id="A", msg_seq=1)
+    check("重复 seq 错误翻成中文", not ok6 and "重复" in err6, err6)
+    state.mode.clear()
+
+    # 100017 是歧义码：同一 code 既是"机器人不存在"也是"频率限制"（实测 2026-11-28）。
+    # 只按 code 查表会把限流误报成"机器人被下架"，排障方向会彻底跑偏。
+    check("限流不被误报成机器人下架",
+          botapi._err_text(100017, "接口调用超过频率限制", 40023001) == "调用太频繁，请稍后重试",
+          botapi._err_text(100017, "接口调用超过频率限制", 40023001))
+    check("真·机器人不存在仍给中文",
+          "不存在" in botapi._err_text(100017, "机器人不存在或被下架", None),
+          botapi._err_text(100017, "机器人不存在或被下架", None))
+    check("英文 message 回落中文码表",
+          botapi._err_text(100016, "invalid appid or secret", None) == "AppID 或 Secret 不对",
+          botapi._err_text(100016, "invalid appid or secret", None))
+
+    # ============================================================ C WS
+    print("\n[C] WebSocket（自实现 RFC6455）")
+    got: list[tuple[str, dict]] = []
+    ws = botws.BotWS(api, cfg, lambda n, d: got.append((n, d)))
+    ws.start()
+    deadline = time.time() + 15
+    while time.time() < deadline and not (ws.connected and state.ws_identify):
+        time.sleep(0.1)
+    check("WS 已连接并就绪", ws.connected, ws.last_error)
+    check("发过 Identify", bool(state.ws_identify), str(state.ws_identify)[:80])
+    if state.ws_identify:
+        ident = state.ws_identify[-1]
+        check("Identify token 前缀是 QQBot ",
+              str(ident.get("token") or "").startswith("QQBot "),
+              str(ident.get("token"))[:20])
+        check("Identify intents 正确", ident.get("intents") == 33554432,
+              str(ident.get("intents")))
+        check("Identify 带 shard", ident.get("shard") == [0, 1])
+    check("收到 READY 并记录了 session", bool(ws._session_id), ws._session_id)
+
+    # 心跳必须在 READY 之后真正发出（旧 bug：线程创建即退出，一个心跳都没发，
+    # 真机上表现为"连上 60 秒后必掉线"，而离线自检当时完全看不出来）
+    deadline = time.time() + 6
+    while time.time() < deadline and not state.ws_beats:
+        time.sleep(0.1)
+    check("READY 后发出心跳（op=1）", bool(state.ws_beats), "心跳数=%d" % len(state.ws_beats))
+    check("心跳后连接仍存活", ws.connected and ws.connect_count == 1,
+          "conns=%d err=%s" % (ws.connect_count, ws.last_error))
+
+    # 主动推事件（走真实 WS 帧）
+    pushed = False
+    for _ in range(50):
+        if state.ws_clients:
+            pushed = state.ws_clients[0].push(
+                "C2C_MESSAGE_CREATE",
+                mock_bot.event("EVT1", "来自 ws 的消息", user="USER_WS_1"), seq=9)
+            break
+        time.sleep(0.1)
+    check("mock 成功推送事件", pushed)
+    deadline = time.time() + 8
+    while time.time() < deadline and not got:
+        time.sleep(0.1)
+    check("botws 收到并分发事件", any(n == "C2C_MESSAGE_CREATE" for n, _ in got),
+          str([n for n, _ in got]))
+    if got:
+        d = got[0][1]
+        check("事件体完整（id/content/author）",
+              d.get("id") and d.get("content") and d.get("author"))
+    check("事件计数 > 0", ws.status()["events"] > 0)
+    ws.stop()
+
+    # 帧编解码边界：超长 payload（>125）必须走 126 长度分支
+    big = "x" * 300
+    ok_big = False
+    try:
+        ws2 = botws.BotWS(api, cfg, lambda n, d: None)
+        ws2.start()
+        for _ in range(100):
+            if ws2.connected:
+                break
+            time.sleep(0.1)
+        if ws2.connected and state.ws_clients:
+            ok_big = state.ws_clients[0].push(
+                "C2C_MESSAGE_CREATE", mock_bot.event("EVT2", big), seq=10)
+        time.sleep(0.4)
+        ws2.stop()
+    except Exception:                                     # noqa: BLE001
+        ok_big = False
+    check("超长帧（>125 字节）能正常收发", ok_big)
+
+    # ============================================================ D 事件解析
+    print("\n[D] 事件解析")
+    ev = mock_bot.event("M1", "<@!abc> 你好😀", user="U1")
+    m = events.parse_event("C2C_MESSAGE_CREATE", ev)
+    check("单聊事件 → u: 会话", m and m["conv"] == "u:U1", m and m["conv"])
+    check("剥掉 @ 标记", m and "<@" not in m["text"] and "你好" in m["text"], m["text"])
+    check("保留 emoji 字符", m and "😀" in m["text"])
+    ev_g = mock_bot.event("M2", "群消息", group="G1", user="MB1", nickname="张三")
+    mg = events.parse_event("GROUP_AT_MESSAGE_CREATE", ev_g)
+    check("群事件 → g: 会话与发言人", mg and mg["conv"] == "g:G1"
+          and mg["sender_name"] == "张三")
+    check("群消息无群名（官方不给）", mg and mg["conv_name"] == "")
+    ev_img = mock_bot.event("M3", "", user="U1", attachments=[
+        {"content_type": "image/png", "url": "https://x/a.png"}])
+    mi = events.parse_event("C2C_MESSAGE_CREATE", ev_img)
+    check("图片附件被识别", mi and len(mi["images"]) == 1 and mi["text"] == "[图片]")
+    ev_v = mock_bot.event("M4", "", user="U1", attachments=[
+        {"content_type": "voice/silk", "url": "https://x/a.silk"}])
+    mv = events.parse_event("C2C_MESSAGE_CREATE", ev_v)
+    check("语音降级成占位", mv and "[语音]" in mv["text"], mv and mv["text"])
+    check("忽略非消息事件",
+          events.parse_event("GROUP_ADD_ROBOT", {"group_openid": "G1"}) is None)
+    check("缺 id 返回 None",
+          events.parse_event("C2C_MESSAGE_CREATE", {"content": "x"}) is None)
+    check("时间戳 ISO8601 解析",
+          abs(events.parse_ts("2026-11-28T10:00:00+08:00") - 1795831200) < 1,
+          str(events.parse_ts("2026-11-28T10:00:00+08:00")))
+    check("时间戳毫秒转秒",
+          events.parse_ts(1795831200123) == 1795831200)
+    check("群 @ 事件名判定",
+          events.parse_event("GROUP_MESSAGE_CREATE",
+                             mock_bot.event("M5", "x", group="G2")) is not None)
+
+    # ============================================================ E 存储
+    print("\n[E] 存储与去重")
+    base = st.message_count()
+    m_in = events.parse_event("C2C_MESSAGE_CREATE",
+                              mock_bot.event("DUP1", "第一条", user="U9"))
+    check("入库新消息", app.ingest(m_in) is True)
+    check("重复投递被去重", app.ingest(
+        events.parse_event("C2C_MESSAGE_CREATE",
+                           mock_bot.event("DUP1", "第一条", user="U9"))) is False)
+    check("消息数只 +1", st.message_count() == base + 1,
+          "%d → %d" % (base, st.message_count()))
+    mid_l, ts_l = st.get_last_inbound("u:U9")
+    check("记住被动回复用的 msg_id", mid_l == "DUP1", mid_l)
+    check("seq 递增且不重复", (st.next_seq("u:U9", "DUP1"), st.next_seq("u:U9", "DUP1")) == (1, 2))
+    check("peers 能反推已发现对象",
+          any(p["peer"] == "U9" for p in st.peers("c2c")))
+    check("未读计数正确", st.unread_total() >= 1)
+
+    # ============================================================ E2 事件归档
+    print("\n[E2] 事件归档")
+    cfg["event_archive"] = True
+    app._ARCH_SWEPT[0] = time.time()          # 压住自动清理，免得干扰行数断言
+    arch = tmp / ("events-%s.jsonl" % time.strftime("%Y%m%d"))
+    try:
+        if arch.exists():
+            arch.unlink()
+    except OSError:
+        pass
+    app._archive_event("C2C_MESSAGE_CREATE",
+                       mock_bot.event("ARCH1", "归档测试", user="U9"))
+    check("归档文件已生成", arch.is_file())
+    lines = ([x for x in arch.read_text(encoding="utf-8").splitlines() if x.strip()]
+             if arch.is_file() else [])
+    rec = json.loads(lines[0]) if lines else {}
+    check("归档记录可被 json 解析且带事件名",
+          rec.get("t") == "C2C_MESSAGE_CREATE" and "d" in rec, str(rec)[:80])
+    app._archive_event("GROUP_MESSAGE_CREATE",
+                       mock_bot.event("ARCH2", "第二条", group="G1"))
+    n2 = len([x for x in arch.read_text(encoding="utf-8").splitlines() if x.strip()])
+    check("归档是追加不是覆盖", n2 == 2, "行数 %d" % n2)
+    # 超长事件不能把盘写爆，截断后仍要能被解析出来
+    app._archive_event("C2C_MESSAGE_CREATE", {"blob": "x" * 80000})
+    tail_line = [x for x in arch.read_text(encoding="utf-8").splitlines() if x.strip()][-1]
+    try:
+        trunc_ok = json.loads(tail_line).get("d", {}).get("_truncated") is True
+    except ValueError:
+        trunc_ok = False
+    check("超长事件被截断且仍可解析", trunc_ok, tail_line[:60])
+    # 开关关掉时一条都不写
+    before = len(arch.read_text(encoding="utf-8").splitlines())
+    cfg["event_archive"] = False
+    app._archive_event("C2C_MESSAGE_CREATE", {"x": 1})
+    after = len(arch.read_text(encoding="utf-8").splitlines())
+    check("event_archive=false 时不写盘", before == after, "%d → %d" % (before, after))
+    cfg["event_archive"] = True
+    # 过期清理：旧文件删、当天的留
+    old = tmp / "events-20000101.jsonl"
+    old.write_text("{}\n", encoding="utf-8")
+    past = time.time() - 30 * 86400
+    os.utime(old, (past, past))
+    app._sweep_archive()
+    check("超过保留期的归档被清理", not old.exists())
+    check("当天的归档不会被误删", arch.exists())
+
+    # ============================================================ F 页面
+    print("\n[F] 页面与发送")
+    s, h, b = request("GET", BASE + "/healthz")
+    check("healthz 200", s == 200 and txt(b) == "ok")
+    s, h, b = request("GET", BASE + "/")
+    check("无令牌 → 口令页", s == 200 and "需要访问口令" in txt(b))
+    check("口令页不泄露令牌", TOKEN not in txt(b))
+    s, h, b = request("POST", BASE + "/auth", form(code="wrong"))
+    check("错误口令 302 回 /a", s == 302 and "/a?w=1" in h.get("Location", ""))
+    s, h, b = request("POST", BASE + "/auth", form(code=CODE))
+    check("正确口令 302 带令牌",
+          s == 302 and ("t=" + TOKEN) in h.get("Location", ""))
+    check("Set-Cookie 不加 Secure", "Secure" not in h.get("Set-Cookie", ""))
+
+    s, h, b = request("GET", BASE + "/" + Q)
+    home = txt(b)
+    check("首页 200", s == 200, "status=%s" % s)
+    check("首页列出会话", "U9" in home or "用户" in home, home[:160])
+    check("首页有 meta 自动刷新", 'http-equiv="refresh"' in home)
+    audit_page("首页", b, cfg["max_page_bytes"])
+
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=u:U9")
+    chat = txt(b)
+    check("会话页显示消息", "第一条" in chat)
+    check("会话页显示回复窗口", "可回复" in chat or "窗口" in chat, chat[:200])
+    check("会话页有发送表单", 'action="/send?t=' in chat)
+    check("会话页有表情入口", "/em?" in chat)
+    check("会话页说明无历史接口", "历史" in chat)
+    audit_page("会话页", b, cfg["max_page_bytes"])
+
+    s, h, b = request("GET", BASE + "/p" + Q + "&w=f")
+    peers_page = txt(b)
+    check("已发现页列出对象", "U9" in peers_page or "用户" in peers_page)
+    check("已发现页说明 openid 与真实号码的关系",
+          "openid" in peers_page and "真实" in peers_page, peers_page[:200])
+    audit_page("已发现页", b, cfg["max_page_bytes"])
+
+    s, h, b = request("GET", BASE + "/p" + Q + "&w=g")
+    check("已发现-群 200", s == 200)
+    audit_page("已发现群页", b, cfg["max_page_bytes"])
+
+    s, h, b = request("GET", BASE + "/s" + Q)
+    status = txt(b)
+    check("状态页显示凭据有效", "凭据有效" in status, status[:160])
+    check("状态页显示接口地址", "接口" in status)
+    check("状态页不显示 secret", cfg["secret"] not in status)
+    check("状态页不显示明文 token", mock_bot.TOKEN not in status)
+    audit_page("状态页", b, cfg["max_page_bytes"])
+
+    s, h, b = request("GET", BASE + "/e/1f600.png")
+    check("emoji 图 200 PNG", s == 200 and b[:4] == b"\x89PNG")
+    check("emoji 图免鉴权", TOKEN not in txt(b))
+    s, h, b = request("GET", BASE + "/e/zzzz.png" + Q)
+    check("非法 emoji 码 404", s == 404, "status=%s" % s)
+
+    s, h, b = request("GET", BASE + "/em" + Q + "&k=u:U9")
+    check("表情页有 emoji", "/e/1f600.png" in txt(b))
+    check("表情页有表情包入口", "/st?" in txt(b))
+    audit_page("表情页", b, cfg["max_page_bytes"])
+
+    # 草稿
+    st.clear_draft("u:U9")
+    s, h, b = request("GET", BASE + "/d" + Q + "&k=u:U9&e=1f600")
+    check("点 emoji → 302", s == 302)
+    check("草稿已存", st.get_draft("u:U9") == "\U0001F600", repr(st.get_draft("u:U9")))
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=u:U9&au=0")
+    check("草稿回填输入框", 'value="\U0001F600"' in txt(b))
+
+    # 发送：窗口内 → 被动回复带 msg_id
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="手机回的"))
+    check("发送 → 302 PRG", s == 302, "status=%s" % s)
+    check("窗口内走被动回复（带 msg_id）",
+          state.sent[-1]["params"].get("msg_id") == "DUP1",
+          str(state.sent[-1]["params"]))
+    check("msg_seq 已递增", state.sent[-1]["params"].get("msg_seq") == 3,
+          str(state.sent[-1]["params"].get("msg_seq")))
+    check("发送后草稿清空", st.get_draft("u:U9") == "")
+    check("自己发的消息也入库",
+          any(m["is_self"] and "手机回的" in m["text"] for m in st.messages("u:U9", 20)))
+
+    # 超窗口 → 仍然先试被动（实测平台给的窗口比文档宽），失败才提示
+    old = int(time.time()) - cfg["reply_window_c2c"] - 10
+    st.set_last_inbound("u:U9", "DUP1", old)
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=u:U9")
+    check("私聊超窗仍显示可随时回复（有唤醒通道）",
+          "随时回复" in txt(b), txt(b)[:200])
+    # 群没有唤醒通道，超窗只能如实提示
+    st.set_last_inbound("g:G2", "DUPG", old)
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=g:G2")
+    check("群超窗提示仍可试发", "仍可试发" in txt(b), txt(b)[:200])
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="窗过期仍试被动"))
+    check("窗过期仍走被动回复（不许本地拦截）",
+          state.sent[-1]["params"].get("msg_id") == "DUP1",
+          str(state.sent[-1]["params"]))
+    state.mode["send_fail"] = True
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="超窗口"))
+    check("超窗口发送失败 → 302 带错误", s == 302 and "e=" in h.get("Location", ""),
+          h.get("Location", "")[:60])
+    check("超窗口失败给中文提示",
+          "时间窗" in urllib.parse.unquote(h.get("Location", "")),
+          h.get("Location", "")[:80])
+    state.mode.clear()
+
+    # ---- 三级降级（2026-11-28 真凭据实测后新增）--------------------
+    # ① 窗口过期 + 私聊：被动、唤醒都失败时，必须降级到主动并最终发出
+    st.set_last_inbound("u:U9", "DUP1", old)
+    state.mode["fail_weak"] = True
+    del state.attempts[:]
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="唤醒降级"))
+    chans = [a["channel"] for a in state.attempts]
+    check("窗口过期后私聊按 被动→唤醒→主动 降级",
+          chans == ["被动", "唤醒", "主动"], "实际顺序 %s" % chans)
+    check("降级到主动后确实发出去了", s == 302 and "e=" not in h.get("Location", ""),
+          h.get("Location", "")[:60])
+    state.mode.clear()
+
+    # ② 私聊无入站 → 直接走唤醒（is_wakeup=True），这是「随时能回」的关键
+    st.set_last_inbound("u:FRESH", "", 0)
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:FRESH", text="唤醒直达"))
+    check("私聊无入站 → 走唤醒通道",
+          len(state.sent) == before + 1
+          and state.sent[-1]["params"].get("is_wakeup") is True
+          and "msg_id" not in state.sent[-1]["params"],
+          str(state.sent[-1]["params"]) if state.sent else "没有发出任何请求")
+
+    # ③ 群主动无权限 → 如实给中文提示，不许把「无权限」透成平台原文
+    st.set_last_inbound("g:G1", "", 0)
+    state.mode["no_perm_group"] = True
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="g:G1", text="群主动"))
+    loc = urllib.parse.unquote(h.get("Location", ""))
+    check("群主动无权限 → 提示去群设置开权限",
+          s == 302 and "主动回复权限" in loc, loc[:100])
+    check("群不会误用唤醒通道（is_wakeup 只对 c2c）",
+          all("is_wakeup" not in x["params"] for x in state.sent if "/groups/" in x["path"]),
+          "有群请求带上了 is_wakeup")
+    state.mode.clear()
+
+    # ④ 非窗口类错误（seq 冲突）绝不降级，否则会重复发出去
+    st.set_last_inbound("u:U9", "DUP1", int(time.time()))
+    state.mode["dup_seq"] = True
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="seq 冲突"))
+    state.mode.clear()
+    check("seq 冲突时不降级重发（防重复消息）",
+          len(state.sent) == before, "多发了 %d 条" % (len(state.sent) - before))
+
+    # ⑤ 本地 seq 落后于平台（换机/重装/外部脚本发过）→ 必须自愈，不能直接失败
+    st.set_last_inbound("u:U9", "FRESH9", int(time.time()))
+    st.meta_set("seq:u:U9:FRESH9", "0")        # 本地从 1 开始，而平台说 <=100 全被占用
+    state.mode["dup_below_seq"] = 100
+    del state.attempts[:]
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="换机自愈"))
+    passive = [a for a in state.attempts if a["channel"] == "被动"]
+    state.mode.clear()
+    check("去重撞车后跳到更大的 msg_seq 重试",
+          len(passive) >= 2
+          and int(passive[-1]["params"].get("msg_seq") or 0) > 100,
+          "被动尝试 %d 次，seq=%s" % (
+              len(passive), [a["params"].get("msg_seq") for a in passive]))
+    check("去重自愈后消息确实发出", "e=" not in h.get("Location", ""),
+          h.get("Location", "")[:70])
+
+    # ⑥ 唤醒配额用完（「召回消息已达区间上限」）→ 必须退避，不能每次都白试一次
+    app._WAKE_COOL_UNTIL = 0.0
+    st.meta_set("inbound:u:U9", "")             # 无入站 → 直接走唤醒
+    state.mode["wake_quota"] = True
+    del state.attempts[:]
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="唤醒配额"))
+    first = [a["channel"] for a in state.attempts]
+    check("唤醒配额用完仍能靠主动消息发出",
+          "e=" not in h.get("Location", "") and "主动" in first,
+          "通道顺序 %s / %s" % (first, h.get("Location", "")[:50]))
+    check("唤醒配额错误被识别并进入退避",
+          app._WAKE_COOL_UNTIL > time.time(), "cool_until=%s" % app._WAKE_COOL_UNTIL)
+    del state.attempts[:]
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="退避后"))
+    second = [a["channel"] for a in state.attempts]
+    check("退避生效：第二次不再试唤醒",
+          "唤醒" not in second, "通道顺序 %s" % second)
+    state.mode.clear()
+    app._WAKE_COOL_UNTIL = 0.0                  # 复位，别影响后续用例
+
+    # 表情包：上传 + 发出
+    st.set_last_inbound("u:U9", "DUP1", int(time.time()))
+    before_up = len(state.uploads)
+    s, h, b = request("GET", BASE + "/st" + Q + "&k=u:U9&e=1f389")
+    check("发表情包 → 302", s == 302, "status=%s" % s)
+    check("先上传再发送", len(state.uploads) > before_up)
+    check("最后一条是 msg_type=7",
+          state.sent[-1]["params"].get("msg_type") == 7,
+          str(state.sent[-1]["params"])[:80])
+
+    # ============================================================ G 收尾
+    print("\n" + "=" * 66)
+    passed = sum(1 for r in RESULTS if r[0])
+    failed = [r for r in RESULTS if not r[0]]
+    print("断言合计：%d 项，通过 %d，失败 %d" % (len(RESULTS), passed, len(failed)))
+    print("页面样本：%d 个，最大 %d 字节"
+          % (len(PAGES), max((len(x) for _, x in PAGES), default=0)))
+    if failed:
+        print("\n失败明细：")
+        for _, name, detail in failed:
+            print("  - %s  %s" % (name, detail))
+    print("=" * 66)
+    print("合格" if not failed else "不合格")
+    print("临时目录保留（未做删除）：%s" % tmp)
+
+    try:
+        srv.shutdown()
+        http_srv.shutdown()
+        ws_srv.shutdown()
+        for x in (srv, http_srv, ws_srv):
+            x.server_close()
+        st.close()
+    except Exception:                                     # noqa: BLE001
+        pass
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,823 @@
+"""bot-nokia · 给 Nokia 220 4G（Opera Mini 4.4）用的零 JS QQ 机器人前端。
+
+与 qq-nokia（OneBot 版）的根本区别
+---------------------------------
+- 身份是**官方机器人账号**，不是用户的 QQ 号 → 不存在"伪装客户端"的封号风险。
+- 官方**没有好友/群列表接口**，也没有历史消息接口，所以：
+  * 通讯录页改为"已发现的会话"（谁跟机器人说过话）；
+  * 「打开会话补历史」取消，页面只显示接入后收到的消息。
+- 发言必须尽量带 msg_id 走**被动回复**（群 5 分钟 / 单聊 60 分钟），
+  超窗口会失败，页面要明确告知。
+
+路由
+    GET  /              会话列表（未读 / 最后一条）
+    GET  /c?k=u:xxx     会话页（看消息 + 发文本表单）
+    GET  /p?w=f|g       已发现的会话（单聊 / 群）
+    GET  /s             状态：WS 连接、凭据、统计
+    GET  /a             访问口令页
+    GET  /em            表情面板
+    GET  /d             追加 emoji 到草稿
+    GET  /st            发内置表情包（图片消息）
+    GET  /e/<码点>.png  emoji 小图
+    GET  /i?k=<key>     聊天图片
+    GET  /healthz       健康检查（不鉴权）
+    POST /auth          校验口令（PRG）
+    POST /send          发消息（PRG）
+
+自动更新：零 JS，用 HTTP Refresh 头 + <meta http-equiv="refresh"> 双通道让页面自载。
+只在第 1 页生效，URL 加 au=0 可临时关（打字时用，否则刷新会清空输入框）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import sys
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import botapi                                        # noqa: E402
+import botws                                         # noqa: E402
+import compat                                        # noqa: E402
+import config                                        # noqa: E402
+import emoji as emo                                  # noqa: E402
+import events                                        # noqa: E402
+import media as media_mod                            # noqa: E402
+import render                                         # noqa: E402
+from store import Store                               # noqa: E402
+
+CFG: dict = {}
+ST: Store | None = None
+API: botapi.BotAPI | None = None
+WS: botws.BotWS | None = None
+MEDIA: media_mod.Media | None = None
+AUTH_TOKEN = ""
+COOKIE_AUTH = "botauth"
+COOKIE_MAX_AGE = 365 * 86400
+# 会话键：u:<user_openid> / g:<group_openid>。openid 是长串，可能含 - _
+# 长度下限放宽到 1：真实 openid 都是 32+ 位，校验过紧只会在自检/手填时误伤
+_CONV_RE = re.compile(r"^[ug]:[A-Za-z0-9_\-]{1,80}$")
+_EMOJI_PATH_RE = re.compile(r"^/e/([0-9a-f]{2,}(?:-[0-9a-f]{2,}){0,8})\.png$")
+
+
+def auth_token(code: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", (code or "").encode("utf-8"),
+                               b"bot-nokia", 100_000).hex()[:32]
+
+
+def init(cfg: dict, st: Store, api: botapi.BotAPI) -> None:
+    """注入依赖。selftest 用同一入口在线程里起服务，不依赖全局副作用。"""
+    global CFG, ST, API, MEDIA, AUTH_TOKEN
+    CFG, ST, API = cfg, st, api
+    AUTH_TOKEN = auth_token(cfg.get("access_code") or "") if cfg.get("access_code") else ""
+    render.set_token(AUTH_TOKEN)
+    render.set_emoji_px(int(cfg.get("emoji_px") or 20))
+    data_dir = Path(str(cfg.get("data_dir") or "")) if cfg.get("data_dir") else (ROOT / "data")
+    emo.init(data_dir / "emoji", cfg)
+    MEDIA = media_mod.Media(data_dir / "media", cfg)
+    if cfg.get("access_code"):
+        sys.stderr.write("[auth] 页面口令已启用\n")
+    if not config.has_credentials(cfg):
+        sys.stderr.write("[warn] 未配置 appid / secret：收不到也发不出消息\n")
+
+
+def ingest(msg: dict) -> bool:
+    """把规范化后的消息入库，登记图片并异步预取，记住被动回复用的 msg_id。
+
+    返回是否新消息（官方同一条消息可能重复投递，靠 msg_id 主键去重）。
+    """
+    if not (ST and msg):
+        return False
+    conv = str(msg.get("conv") or "")
+    images = msg.get("images") or []
+    if images:
+        first = images[0] if isinstance(images[0], dict) else {}
+        url = str(first.get("url") or "")
+        if url:
+            key = media_mod.key_for(url)
+            msg["media"] = key
+            ST.media_register(key, url, str(first.get("kind") or "image"))
+            if MEDIA is not None:
+                MEDIA.ensure_async(key, url)
+    stored = ST.put_message(msg, unread_delta=0 if msg.get("is_self") else 1)
+    if stored and not msg.get("is_self"):
+        # 被动回复只能基于「最近一条入站消息」，必须持久化（重启后窗口仍有效）
+        ST.set_last_inbound(conv, str(msg.get("msg_id") or ""),
+                            int(msg.get("ts") or time.time()))
+    return stored
+
+
+_ARCH_SWEPT = [0.0]          # 上次清理过期归档的时间戳
+
+
+def _data_dir() -> str:
+    return str(CFG.get("data_dir") or (ROOT / "data"))
+
+
+def _archive_event(name: str, data: dict) -> None:
+    """把收到的原始事件追加到 data/events-YYYYMMDD.jsonl。
+
+    为什么必须做：官方**没有历史消息接口**，接入前和归档没开时的消息永久不可得；
+    连"收到过但解析失败"这类事实，也只有原始 payload 能证明。
+    为什么在入库之前写：parse/ingest 抛异常时原文仍在，复盘才有据可查。
+    归档失败绝不能影响主流程，整体静默。
+    """
+    if not CFG.get("event_archive"):
+        return
+    try:
+        rec = {"ts": int(time.time()), "t": name, "d": data}
+        line = json.dumps(rec, ensure_ascii=False)
+        if len(line) > 60000:
+            # 单条异常大：只留事件名与头部，别把盘写爆
+            rec = {"ts": rec["ts"], "t": name,
+                   "d": {"_truncated": True, "_head": line[:2000]}}
+            line = json.dumps(rec, ensure_ascii=False)
+        path = os.path.join(_data_dir(), "events-%s.jsonl" % time.strftime("%Y%m%d"))
+        os.makedirs(_data_dir(), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:                                   # noqa: BLE001
+        pass
+    now = time.time()
+    if now - _ARCH_SWEPT[0] > 3600:                     # 每小时最多扫一次
+        _ARCH_SWEPT[0] = now
+        _sweep_archive()
+
+
+def _sweep_archive() -> None:
+    """删掉超过 event_archive_days 天的 events-*.jsonl。失败静默。"""
+    try:
+        keep = max(1, int(CFG.get("event_archive_days") or 7))
+        cutoff = time.time() - keep * 86400
+        folder = _data_dir()
+        for fn in os.listdir(folder):
+            if not (fn.startswith("events-") and fn.endswith(".jsonl")):
+                continue
+            p = os.path.join(folder, fn)
+            try:
+                if os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+                    sys.stderr.write("[arch] 清理过期归档 %s\n" % fn)
+            except OSError:
+                pass
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def on_ws_event(name: str, data: dict) -> None:
+    """WebSocket 事件回调。必须快：只写库/写盘，不做网络请求。"""
+    _archive_event(name, data)
+    try:
+        msg = events.parse_event(name, data,
+                                 text_limit=int(CFG.get("message_limit") or 500))
+        if msg:
+            ingest(msg)
+            # 事件名必须一并记下来：`GROUP_AT_MESSAGE_CREATE` 与
+            # `GROUP_MESSAGE_CREATE` 都算群消息，但前者是 @ 触发、后者是全量。
+            # 曾经只记时间不记名字，导致"群里到底 @ 没 @ 就收得到"这件事查无可查。
+            ST.meta_set("last_event", "%s %s" % (
+                name, time.strftime("%m-%d %H:%M:%S")))
+            sys.stderr.write("[ev] %s %s\n" % (
+                name, time.strftime("%H:%M:%S")))
+        elif events.is_pingable(name, data):
+            # 入群/加好友：只记一笔，让状态页能看到
+            ST.meta_set("last_notice", "%s %s" % (
+                name, time.strftime("%m-%d %H:%M:%S")))
+            sys.stderr.write("[ev] %s（通知）\n" % name)
+    except Exception as exc:                             # noqa: BLE001
+        sys.stderr.write("[ws] 入库失败 %s: %s\n" % (name, exc))
+
+
+def conv_parts(k: str) -> tuple[str, str]:
+    return ("group" if k.startswith("g:") else "c2c"), k[2:]
+
+
+def conv_label(kind: str, peer: str, name: str = "") -> str:
+    """官方不给昵称/群名，只能退化显示 openid 短码。"""
+    if name:
+        return name
+    tail = peer[-6:] if len(peer) > 6 else peer
+    return ("群 " if kind == "group" else "用户 ") + tail
+
+
+def _window_err(err: str) -> bool:
+    """平台是不是因为「超出被动回复窗口」拒绝的。
+
+    平台对这种情况的 code 有多个（40034100 / 40054013 …）且文案会变，
+    但中文 message 里一定带「时间窗」。用文案判比硬编码 code 稳。
+    """
+    return "时间窗" in (err or "")
+
+
+def _dup_err(err: str) -> bool:
+    """是不是 msg_seq 去重撞车（40054005「消息被去重，请检查请求msgseq」）。
+
+    平台的去重记录在服务端，本地计数落后时（换机/重装/外部脚本发过）必撞，
+    这种情况可以跳到更大的 seq 自愈，不该直接失败。
+    """
+    e = err or ""
+    return "去重" in e or "重复发送" in e or "msgseq" in e.lower() or "msg_seq" in e.lower()
+
+
+def _wake_quota_err(err: str) -> bool:
+    """唤醒通道的区间配额用完了（「召回消息已达区间上限」）。
+
+    实测（2026-11-28）：`is_wakeup` 不是「30 天内随便发」，它有**区间配额**，
+    一个区间内发满就拒。配额用完后再死试只是白费一次请求，所以命中后退避一段时间。
+    """
+    e = err or ""
+    return "区间上限" in e or "召回消息" in e
+
+
+# 唤醒通道退避到此时间点（进程内）。换进程会重试一次，代价只是一个失败请求。
+_WAKE_COOL_UNTIL = 0.0
+
+
+def reply_window(k: str) -> tuple[int, int]:
+    """返回 (剩余秒数, 窗口总长)。**只用于界面提示，不用于拦截发送。**
+
+    实测（2026-11-28）：群窗口比文档的 5 分钟宽，一条 390 秒前的 msg_id 仍能发；
+    而主动消息对个人主体机器人无权限。所以本地估算宁可宽松——拦错会白丢消息。
+    """
+    _mid, ts = ST.get_last_inbound(k) if ST else ("", 0)
+    kind, _ = conv_parts(k)
+    total = int(CFG.get("reply_window_group" if kind == "group" else "reply_window_c2c")
+                or (300 if kind == "group" else 3600))
+    if not ts:
+        return 0, total
+    return max(0, total - int(time.time() - ts)), total
+
+
+def url_back() -> str:
+    return "/" + ("?" + render.Q() if render.token() else "")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "BotNokia"
+    sys_version = ""
+    protocol_version = "HTTP/1.0"          # 老代理链路上更稳
+
+    # ------------------------------------------------------------ 输出
+
+    def _cookies(self) -> list[str]:
+        return getattr(self, "_set_cookies", [])
+
+    def _send(self, code: int, body: str | bytes,
+              ctype: str = "text/html; charset=utf-8",
+              refresh: tuple[int, str] | None = None,
+              cache: str = "") -> None:
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            if cache:
+                self.send_header("Cache-Control", cache)
+            else:
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+            if refresh and int(refresh[0]) > 0:
+                self.send_header("Refresh",
+                                 "%d; url=%s" % (int(refresh[0]), refresh[1]))
+            for item in self._cookies():
+                self.send_header("Set-Cookie", item)
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def _html(self, code: int, tpl: str, title: str, body: str,
+              refresh: tuple[int, str] | None = None) -> None:
+        sec, rurl = refresh if refresh else (0, "")
+        page = render.fill(tpl, title, body, refresh=sec, refresh_url=rurl)
+        size = len(page.encode("utf-8"))
+        budget = int(CFG.get("max_page_bytes") or 15360)
+        if size > budget:
+            sys.stderr.write("[warn] 页面 %d 字节超过 %d 预算：%s\n"
+                             % (size, budget, self.path))
+        self._send(code, page, refresh=refresh)
+
+    def _redirect(self, location: str) -> None:
+        try:
+            self.send_response(302)
+            self.send_header("Location",
+                             urllib.parse.quote(location, safe="/?=&#:+,%~"))
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            for item in self._cookies():
+                self.send_header("Set-Cookie", item)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def log_message(self, fmt, *args):                 # noqa: D102
+        try:
+            line = fmt % args
+            # t= 是访问令牌，绝不明文进日志
+            line = re.sub(r"([?&](?:k|t|s)=)[^&\s\"']+", r"\1***", line)
+            sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), line))
+            sys.stderr.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    # ------------------------------------------------------------ 输入
+
+    def _query(self) -> tuple[dict, str]:
+        parsed = urllib.parse.urlsplit(self.path)
+        return urllib.parse.parse_qs(parsed.query, keep_blank_values=True), parsed.path
+
+    @staticmethod
+    def _one(qs: dict, key: str, default: str = "") -> str:
+        v = qs.get(key)
+        if isinstance(v, list):
+            return (v[0] if v else "") or default
+        return (v or "") or default
+
+    def _form(self) -> dict:
+        try:
+            length = min(max(0, int(self.headers.get("Content-Length") or 0)), 16384)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length else b""
+        return {k: (v[0] if isinstance(v, list) and v else "")
+                for k, v in urllib.parse.parse_qs(
+                    raw.decode("utf-8", "replace"), keep_blank_values=True).items()}
+
+    def _add_cookie(self, name: str, value: str) -> None:
+        if not hasattr(self, "_set_cookies"):
+            self._set_cookies = []
+        self._set_cookies.append(compat.build_cookie(name, value, COOKIE_MAX_AGE))
+
+    def _authed(self, qs: dict | None = None, form: dict | None = None) -> bool:
+        if not AUTH_TOKEN:
+            return True
+        cand = ""
+        if qs:
+            cand = self._one(qs, "t")
+        if not cand and form:
+            cand = str(form.get("t") or "")
+        if not cand:
+            cand = compat.parse_cookies(self.headers.get("Cookie")).get(COOKIE_AUTH, "")
+        return bool(cand) and secrets.compare_digest(cand, AUTH_TOKEN)
+
+    def _auth_page(self, wrong: bool = False) -> None:
+        self._html(200, "auth", "进入 · " + str(CFG.get("title") or "QQ 机器人"),
+                   render.auth_body(CFG, wrong))
+
+    def _notice(self, message: str, detail: str = "", code: int = 200,
+                back: str | None = None) -> None:
+        self._html(code, "notice", "提示", render.notice_body(CFG, message, detail, back))
+
+    # ------------------------------------------------------------ GET
+
+    def do_GET(self):                                   # noqa: N802
+        try:
+            self._route_get()
+        except Exception as exc:                        # noqa: BLE001
+            sys.stderr.write("[err] GET %s %s\n" % (self.path, exc))
+            try:
+                self._send(500, '<!DOCTYPE html><html><body>'
+                                '<p>服务器开小差了。</p></body></html>')
+            except Exception:
+                pass
+
+    def _route_get(self) -> None:
+        qs, path = self._query()
+        if path == "/healthz":
+            return self._send(200, "ok", "text/plain; charset=utf-8")
+        if path == "/favicon.ico":
+            return self._send(204, "", "text/plain; charset=utf-8")
+        png = _EMOJI_PATH_RE.match(path)
+        if png:
+            return self._emoji_png(png.group(1))
+        if path == "/a":
+            return self._auth_page(self._one(qs, "w") == "1")
+        if not self._authed(qs):
+            return self._auth_page()
+
+        if path in ("/", "/index.html"):
+            return self._home(qs)
+        if path == "/c":
+            return self._chat(qs)
+        if path == "/p":
+            return self._peers(qs)
+        if path == "/s":
+            return self._status()
+        if path == "/em":
+            return self._emoji_page(qs)
+        if path == "/d":
+            return self._draft_add(qs)
+        if path == "/st":
+            return self._sticker_send(qs)
+        if path == "/i":
+            return self._image(qs)
+        return self._notice("没有这个页面。", code=404)
+
+    # ------------------------------------------------------------ 表情与图片
+
+    def _emoji_png(self, code: str) -> None:
+        try:
+            ch = "".join(chr(int(part, 16)) for part in code.split("-"))
+        except ValueError:
+            return self._send(404, "", "text/plain; charset=utf-8")
+        if len(ch) > 12 or not emo.contains(ch):
+            return self._send(404, "", "text/plain; charset=utf-8")
+        data = emo.png(ch, int(CFG.get("emoji_px") or 20))
+        if not data:
+            return self._send(404, "", "text/plain; charset=utf-8")
+        self._send(200, data, "image/png", cache="max-age=604800")
+
+    def _image(self, qs: dict) -> None:
+        key = self._one(qs, "k")
+        if not re.match(r"^m[0-9a-f]{10,20}$", key or ""):
+            return self._notice("图片编号不对。", back=url_back())
+        if MEDIA is None or ST is None:
+            return self._notice("服务没初始化。")
+        if not MEDIA.have(key):
+            info = ST.media_get(key)
+            if not info or not info.get("url"):
+                return self._notice("这张图没存下来，可能已被清理。", back=url_back())
+            ok, err, w, h = MEDIA.ensure(key, str(info.get("url") or ""))
+            if not ok:
+                return self._notice("图片加载失败。", err, back=url_back())
+            # 无论有没有拿到尺寸都要标记：文件已落盘，state 留着 new 会让
+            # 清理/预取逻辑把它当成"还没下过"，元数据就失真了。
+            ST.media_mark(key, "ok", int(w or 0), int(h or 0))
+        p = MEDIA.path(key)
+        try:
+            data = p.read_bytes()
+        except OSError:
+            return self._notice("图片文件读不出来。", back=url_back())
+        self._send(200, data, "image/jpeg", cache="max-age=86400")
+
+    def _emoji_page(self, qs: dict) -> None:
+        k = self._one(qs, "k")
+        if not _CONV_RE.match(k):
+            return self._notice("会话编号不对。", "先打开一个会话再来选表情。")
+        conv = ST.get_conv(k) or {"conv": k}
+        if not conv.get("name"):
+            kind, peer = conv_parts(k)
+            conv["name"] = conv_label(kind, peer)
+        body = render.emoji_body(CFG, conv, self._one(qs, "e"))
+        self._html(200, "emoji", "表情", body)
+
+    def _draft_add(self, qs: dict) -> None:
+        k = self._one(qs, "k")
+        if not _CONV_RE.match(k):
+            return self._redirect("/?" + render.Q())
+        code = self._one(qs, "e")
+        try:
+            ch = "".join(chr(int(p, 16)) for p in code.split("-")) if code else ""
+        except ValueError:
+            ch = ""
+        if ch and emo.contains(ch):
+            cur = ST.get_draft(k)
+            limit = int(CFG.get("message_limit") or 500)
+            ST.set_draft(k, (cur + ch)[:limit])
+        return self._redirect("/c?" + render.Q(k=k, au=0))
+
+    def _sticker_send(self, qs: dict) -> None:
+        """点表情包：本地渲染大图 → 上传换 file_info → 以图片消息发出。"""
+        k = self._one(qs, "k")
+        if not _CONV_RE.match(k):
+            return self._redirect("/?" + render.Q())
+        code = self._one(qs, "e")
+        try:
+            ch = "".join(chr(int(p, 16)) for p in code.split("-")) if code else ""
+        except ValueError:
+            ch = ""
+        if not ch or not emo.contains(ch):
+            return self._redirect("/em?" + render.Q(k=k, e="没认出这个表情"))
+        px = int(CFG.get("sticker_px") or 128)
+        data = emo.render_sticker(ch, px, int(CFG.get("image_quality") or 62) + 10)
+        if not data:
+            return self._redirect("/em?" + render.Q(k=k, e="服务端渲染失败"))
+        ok, err = self._deliver_media(k, data)
+        if not ok:
+            return self._redirect("/em?" + render.Q(k=k, e=err or "发送失败"))
+        key = media_mod.key_for("sticker:%s:%d" % (ch, px))
+        if MEDIA is not None:
+            try:
+                tmp = MEDIA.path(key).with_suffix(".part")
+                tmp.write_bytes(data)
+                tmp.replace(MEDIA.path(key))
+                ST.media_register(key, "", "sticker")
+                ST.media_mark(key, "ok", px, px)
+            except OSError:
+                pass
+        kind, peer = conv_parts(k)
+        ST.put_message({
+            "msg_id": "local-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3)),
+            "conv": k, "kind": kind, "peer": peer,
+            "sender_id": "bot", "sender_name": "我", "is_self": 1,
+            "text": "[图片]", "media": key, "ts": int(time.time()),
+        }, unread_delta=0)
+        return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))
+
+    # ------------------------------------------------------------ 发送（核心）
+
+    def _deliver_text(self, k: str, text: str) -> tuple[bool, str]:
+        """发文本。三级降级：被动回复 → 唤醒（仅 c2c）→ 主动消息。
+
+        实测（2026-11-28，真凭据）：
+        - 被动回复：群聊窗口比文档的 5 分钟宽（390 秒前的 msg_id 仍成功）；
+        - 唤醒 `is_wakeup`：**私聊可用**，用户发起过一次后 30 天内可周期性发，
+          且不消耗主动消息额度 —— 私聊「随时能回」主要靠它；
+        - 主动消息：**群侧无权限**（平台原话「主动消息失败, 无权限」），
+          私聊侧可用（连发 6 条全成功）。
+        所以降级链按会话类型分开，且本地窗口只作提示、**从不拦截**。
+        """
+        return self._deliver(k, text, None)
+
+    def _deliver(self, k: str, text: str, data: bytes | None) -> tuple[bool, str]:
+        """发送统一入口。data 为 None 走文本，否则先上传再发图片。"""
+        kind, peer = conv_parts(k)
+        info = ""
+        if data is not None:
+            ok, info, err = API.upload_media(kind, peer, data, file_type=1)
+            if not ok:
+                return False, err or "上传失败"
+        tries: list[tuple[str, str]] = []      # (通道名, 错误)
+
+        def send(channel: str, **kw) -> bool:
+            if data is None:
+                ok, _i, err = API.send_text(kind, peer, text, **kw)
+            else:
+                ok, _i, err = API.send_media(kind, peer, info, **kw)
+            if not ok:
+                tries.append((channel, err or "失败"))
+            return ok
+
+        # ① 被动回复：只要有入站 msg_id 就先试，不看本地窗口
+        mid, _ts = ST.get_last_inbound(k)
+        if mid:
+            seq = ST.next_seq(k, mid)
+            if send("被动", msg_id=mid, msg_seq=seq):
+                return True, ""
+            err0 = tries[-1][1]
+            if _dup_err(err0):
+                # 本地计数落后于平台的去重记录 → 跳到时间戳基数重试（两次机会）
+                base = int(time.time()) % 100000
+                for jump in (base, base + 500):
+                    if send("被动", msg_id=mid, msg_seq=ST.bump_seq(k, mid, jump)):
+                        return True, ""
+                    if not _dup_err(tries[-1][1]):
+                        break
+                err0 = tries[-1][1]
+            # 非窗口类错误（内容违规等）再降级只会重复发，直接报错
+            if not _window_err(err0) and not _dup_err(err0):
+                return False, err0
+
+        # ② 唤醒：仅私聊。不过它有区间配额，用完就退避，别每次白试
+        global _WAKE_COOL_UNTIL
+        if kind == "c2c" and time.time() >= _WAKE_COOL_UNTIL:
+            if send("唤醒", wakeup=True):
+                return True, ""
+            if _wake_quota_err(tries[-1][1]):
+                _WAKE_COOL_UNTIL = time.time() + int(
+                    CFG.get("wakeup_cooldown_sec") or 21600)
+
+        # ③ 主动消息
+        if send("主动"):
+            return True, ""
+
+        # 全失败 → 挑最有用的一条错误给用户看
+        names = {"主动": 1, "唤醒": 2, "被动": 3}
+        best = sorted(tries, key=lambda x: names.get(x[0], 9))[0][1]
+        if kind == "group" and "无权限" in best:
+            return False, "群未开「主动回复权限」，需在群设置里打开，或等对方再发一条"
+        return False, best or "发送失败"
+
+    def _deliver_media(self, k: str, data: bytes) -> tuple[bool, str]:
+        """发图片。与文本走同一套三级降级，只是多了一步上传。"""
+        return self._deliver(k, " ", data)
+
+    # ------------------------------------------------------------ 页面
+
+    def _home(self, qs: dict) -> None:
+        size = max(1, int(CFG.get("list_size") or 10))
+        total = ST.conversation_count()
+        pages = max(1, int(math.ceil(total / float(size))))
+        try:
+            page = max(1, min(pages, int(self._one(qs, "pg", "1") or 1)))
+        except ValueError:
+            page = 1
+        convs = ST.conversations(size, (page - 1) * size,
+                                 pin_c2c=bool(CFG.get("pin_c2c", True)))
+        for c in convs:
+            if not c.get("name"):
+                c["name"] = conv_label(c.get("kind") or "", str(c.get("peer") or ""))
+        auto_off = self._one(qs, "au") == "0"
+        auto_sec = int(CFG.get("auto_refresh_list_sec") or 0)
+        refresh = None
+        if auto_sec > 0 and not auto_off and page == 1:
+            refresh = (auto_sec, "/?" + render.Q(pg=1, r=render.stamp()))
+        body = render.home_body(CFG, convs, ST.unread_total(), page, pages,
+                                ST.stats(), auto_sec=auto_sec, auto_off=auto_off)
+        self._html(200, "home", str(CFG.get("title") or "QQ 机器人"), body,
+                   refresh=refresh)
+
+    def _chat(self, qs: dict) -> None:
+        k = self._one(qs, "k")
+        if not _CONV_RE.match(k):
+            return self._notice("会话编号不对。", "会话键形如 u:xxxx 或 g:xxxx。")
+        kind, peer = conv_parts(k)
+        ST.mark_read(k)
+        conv = ST.get_conv(k) or {"conv": k, "kind": kind, "peer": peer,
+                                  "name": "", "unread": 0}
+        if not conv.get("name"):
+            conv["name"] = conv_label(kind, peer)
+        size = max(1, int(CFG.get("page_size") or 12))
+        total = ST.message_count(k)
+        pages = max(1, int(math.ceil(total / float(size))))
+        try:
+            page = max(1, min(pages, int(self._one(qs, "pg", "1") or 1)))
+        except ValueError:
+            page = 1
+        msgs = ST.messages(k, size, (page - 1) * size)
+        pic_limit = int(CFG.get("images_per_page") or 6)
+        seen_pics = 0
+        for m in msgs:
+            key = str(m.get("media") or "")
+            if not key:
+                continue
+            seen_pics += 1
+            if seen_pics > pic_limit:
+                m["pic_ok"] = 0
+                continue
+            have = bool(MEDIA and MEDIA.have(key))
+            m["pic_ok"] = 1 if have else 0
+            if have:
+                w, h = MEDIA.size(key)
+                if w and h:
+                    m["pic_w"], m["pic_h"] = w, h
+        left, win_total = reply_window(k)
+        kind_now, _ = conv_parts(k)
+        if left > 0:
+            window_text = "可回复（剩 %d 分）" % max(1, left // 60)
+        elif kind_now == "c2c":
+            # 私聊有唤醒通道（30 天），不必等对方再发
+            window_text = "可随时回复（唤醒）"
+        elif ST.get_last_inbound(k)[0]:
+            # 群没有唤醒通道，平台实际窗口比本地估算宽，所以只提示不劝退
+            window_text = "预估窗已过，仍可试发"
+        else:
+            window_text = "对方还没发过消息，只能等 ta 先发"
+        auto_off = self._one(qs, "au") == "0"
+        auto_sec = int(CFG.get("auto_refresh_sec") or 0)
+        refresh = None
+        if auto_sec > 0 and not auto_off and page == 1:
+            refresh = (auto_sec, "/c?" + render.Q(k=k, pg=1, r=render.stamp()))
+        body = render.chat_body(CFG, conv, msgs, page, pages, total,
+                                err=self._one(qs, "e"),
+                                info=self._one(qs, "n"),
+                                auto_sec=auto_sec, auto_off=auto_off,
+                                draft=ST.get_draft(k), window_text=window_text)
+        self._html(200, "chat", (conv.get("name") or "会话"), body, refresh=refresh)
+
+    def _peers(self, qs: dict) -> None:
+        """官方没有通讯录接口，这里列的是「跟机器人说过话」的对象。"""
+        which = self._one(qs, "w", "f")
+        if which not in ("f", "g"):
+            which = "f"
+        kind = "group" if which == "g" else "c2c"
+        items = ST.peers(kind)
+        for it in items:
+            if not it.get("name"):
+                it["name"] = conv_label(kind, str(it.get("peer") or ""))
+            it["peer"] = str(it.get("peer") or "")[-6:]
+        size = max(1, int(CFG.get("contact_size") or 18))
+        pages = max(1, int(math.ceil(len(items) / float(size))))
+        try:
+            page = max(1, min(pages, int(self._one(qs, "pg", "1") or 1)))
+        except ValueError:
+            page = 1
+        chunk = items[(page - 1) * size: page * size]
+        for it in chunk:
+            it["_kind"] = "g" if kind == "group" else "p"
+        body = render.peers_body(CFG, which, chunk, page, pages, self._one(qs, "e"))
+        self._html(200, "contacts", "已发现的会话", body)
+
+    def _status(self) -> None:
+        ping = API.ping()
+        body = render.status_body(CFG, ping, ST.stats(),
+                                  ws=WS.status() if WS else None)
+        self._html(200, "status", "状态", body)
+
+    # ------------------------------------------------------------ POST
+
+    def do_POST(self):                                  # noqa: N802
+        try:
+            self._route_post()
+        except Exception as exc:                        # noqa: BLE001
+            sys.stderr.write("[err] POST %s %s\n" % (self.path, exc))
+            try:
+                self._send(500, '<!DOCTYPE html><html><body>'
+                                '<p>提交失败。</p></body></html>')
+            except Exception:
+                pass
+
+    def _route_post(self) -> None:
+        qs, path = self._query()
+        form = self._form()
+        if path == "/auth":
+            got = str(form.get("code") or "").strip()
+            if CFG.get("access_code") and secrets.compare_digest(
+                    got, str(CFG.get("access_code"))):
+                if AUTH_TOKEN:
+                    self._add_cookie(COOKIE_AUTH, AUTH_TOKEN)
+                return self._redirect("/?" + render.Q())
+            return self._redirect("/a?w=1")
+        if not self._authed(qs, form):
+            return self._redirect("/a")
+        if path == "/send":
+            return self._send_msg(form)
+        return self._notice("没有这个提交入口。", code=404)
+
+    def _send_msg(self, form: dict) -> None:
+        k = str(form.get("k") or "")
+        if not _CONV_RE.match(k):
+            return self._redirect("/?" + render.Q())
+        text = compat.clean_text(form.get("text"))[:int(CFG.get("message_limit") or 500)]
+        if not text:
+            return self._redirect("/c?" + render.Q(k=k, e="消息是空的"))
+        ok, err = self._deliver_text(k, text)
+        if not ok:
+            return self._redirect("/c?" + render.Q(k=k, e=err))
+        kind, peer = conv_parts(k)
+        ST.put_message({
+            "msg_id": "local-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3)),
+            "conv": k, "kind": kind, "peer": peer,
+            "sender_id": "bot", "sender_name": "我", "is_self": 1,
+            "text": compat.hard_wrap(text), "ts": int(time.time()),
+        }, unread_delta=0)
+        ST.clear_draft(k)
+        return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))
+
+
+def make_server(host: str, port: int, cfg: dict, st: Store,
+                api: botapi.BotAPI) -> ThreadingHTTPServer:
+    init(cfg, st, api)
+    srv = ThreadingHTTPServer((host, int(port)), Handler)
+    srv.daemon_threads = True
+    return srv
+
+
+def main() -> int:
+    global WS
+    ap = argparse.ArgumentParser(description="bot-nokia 功能机 QQ 机器人前端")
+    ap.add_argument("--host", default="")
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--config", default="")
+    ap.add_argument("--no-ws", action="store_true", help="不连 WebSocket（只做页面/发送）")
+    args = ap.parse_args()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:                                    # noqa: BLE001
+        pass
+
+    cfg = config.load(args.config or None)
+    host = args.host or str(cfg.get("host") or "127.0.0.1")
+    port = args.port or int(cfg.get("port") or 8600)
+    data_dir = Path(str(cfg.get("data_dir") or "")) if cfg.get("data_dir") else (ROOT / "data")
+    st = Store(data_dir / "bot.db")
+    api = botapi.BotAPI(cfg)
+    srv = make_server(host, port, cfg, st, api)
+
+    if cfg.get("ws_enabled") and not args.no_ws:
+        WS = botws.BotWS(api, cfg, on_ws_event)
+        WS.start()
+
+    sys.stderr.write("bot-nokia 已启动： http://%s:%d/\n" % (host, port))
+    sys.stderr.write("AppID：%s  接口：%s  页面口令：%s  WebSocket：%s\n" % (
+        cfg.get("appid") or "未配置", config.effective_api_base(cfg),
+        "开" if cfg.get("access_code") else "关",
+        "连" if WS else "关"))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if WS:
+            WS.stop()
+        srv.shutdown()
+        srv.server_close()
+        st.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

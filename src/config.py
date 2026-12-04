@@ -1,0 +1,127 @@
+"""bot-nokia 配置读取。
+
+约定：默认项写在 DEFAULTS；本机凭据（appid / secret / access_code）只放
+data/config.json，不进代码、不入文档、不进发布包、不打日志。
+config.example.json 是给别人的空白模板。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_FILE = ROOT / "data" / "config.json"
+
+DEFAULTS: dict = {
+    "host": "127.0.0.1",
+    "port": 8600,                # 与 qq-nokia 的 8500 错开，两者可并存
+    "title": "QQ 机器人",
+    "access_code": "",           # 页面访问口令；空 = 不启用（仅限本机）
+    # ---- 官方 Bot 凭据（data/config.json，绝不外传）----
+    "appid": "",
+    "secret": "",
+    # ---- 接口地址 ----
+    # 注意：官方文档写 api.sgroup.qq.com，2026-11 有第三方实测称已统一到
+    # api.bot.qq.com。P0 探针会两个都打一次确认，别硬编码信一个。
+    "api_base": "https://api.bot.qq.com",
+    "api_base_fallback": "https://api.sgroup.qq.com",
+    "token_url": "https://bots.qq.com/app/getAppAccessToken",
+    "sandbox": False,            # true 走 sandbox.api.sgroup.qq.com，只收沙箱事件
+    # intents 位掩码：1<<25 = 33554432 = GROUP_AND_C2C_EVENT（群 + 单聊）
+    "intents": 33554432,
+    "ws_enabled": True,          # 关掉则只做主动发送/手动刷新，不收实时事件
+    # ---- 业务参数 ----
+    "api_timeout": 8,            # 单次外部 API 超时（秒）
+    "hard_timeout": 25,          # 一次页面请求的外部调用总预算（秒）
+    "page_size": 12,             # 会话页每页消息数
+    "list_size": 10,             # 首页每页会话数
+    "message_limit": 500,        # 单条消息最大字符数
+    "max_page_bytes": 15 * 1024,
+    # ---- 被动回复窗口（秒）----
+    # 只用于界面提示，**从不用来拦截发送**。实测（2026-11-28）：
+    # 群窗口比文档的 5 分钟宽（390 秒前的 msg_id 仍成功）；
+    # 私聊另有唤醒通道（is_wakeup，30 天）与主动消息，基本随时可回。
+    "reply_window_group": 300,
+    "reply_window_c2c": 3600,
+    # 一对一优先：私聊会话整体置顶（私聊有唤醒通道，是主入口）
+    "pin_c2c": True,
+    # 唤醒通道配额用完后的退避秒数（实测「召回消息已达区间上限」会持续一段时间）
+    "wakeup_cooldown_sec": 21600,
+    # ---- 零 JS 自动更新（HTTP Refresh 头 + meta 双通道）----
+    # 只在第 1 页生效；URL 加 au=0 可临时关掉（打字时用，避免刷新清空输入框）。
+    "auto_refresh_sec": 45,
+    "auto_refresh_list_sec": 60,
+    # ---- emoji：服务端用 Segoe UI Emoji 渲染成小 PNG，手机端只收图片 ----
+    "emoji_px": 20,
+    "emoji_per_msg": 8,
+    "emoji_per_page": 32,
+    # ---- 图片：服务端下载并缩到 200px 宽 JPEG（动图取第一帧）----
+    "image_max_width": 200,
+    "image_quality": 62,
+    "image_max_bytes": 8 * 1024 * 1024,
+    "image_workers": 2,
+    "images_per_page": 6,
+    "sticker_px": 128,
+    # ---- 事件归档：把收到的原始事件按天追加到 data/events-YYYYMMDD.jsonl ----
+    # 官方没有历史消息接口，归档是唯一能事后复盘的东西；关掉不影响收发。
+    "event_archive": True,
+    "event_archive_days": 7,
+    # 数据目录：默认 <项目>/data。自检用它把 emoji/图片缓存指到临时目录。
+    "data_dir": "",
+}
+
+_INT_KEYS = ("port", "intents", "api_timeout", "hard_timeout", "page_size",
+             "list_size", "message_limit", "max_page_bytes",
+             "reply_window_group", "reply_window_c2c", "wakeup_cooldown_sec",
+             "auto_refresh_sec", "auto_refresh_list_sec",
+             "emoji_px", "emoji_per_msg", "emoji_per_page",
+             "image_max_width", "image_quality", "image_max_bytes",
+             "image_workers", "images_per_page", "sticker_px",
+             "event_archive_days")
+
+_STR_KEYS = ("access_code", "appid", "secret", "api_base", "api_base_fallback",
+             "token_url", "data_dir", "title", "host")
+
+
+def load(path: str | Path | None = None) -> dict:
+    """读配置并合并默认值。坏 JSON 不崩，退回默认值并打日志。"""
+    cfg = copy.deepcopy(DEFAULTS)
+    target = Path(path) if path else CONFIG_FILE
+    if target.is_file():
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update({k: v for k, v in raw.items() if k in DEFAULTS})
+        except (OSError, ValueError) as exc:
+            sys.stderr.write("[cfg] 读 %s 失败，用默认值：%s\n" % (target, exc))
+    for key in _INT_KEYS:
+        try:
+            cfg[key] = int(cfg[key])
+        except (TypeError, ValueError):
+            cfg[key] = DEFAULTS[key]
+    for key in _STR_KEYS:
+        cfg[key] = str(cfg.get(key) or "").strip()
+    # JSON 的 true/false 不能被 int() 吃掉，单独兜布尔项
+    for key in ("sandbox", "ws_enabled", "pin_c2c", "event_archive"):
+        val = cfg.get(key)
+        cfg[key] = (str(val).lower() in ("1", "true", "yes", "on")
+                    if isinstance(val, str) else bool(val))
+    cfg["api_base"] = cfg["api_base"].rstrip("/")
+    cfg["api_base_fallback"] = cfg["api_base_fallback"].rstrip("/")
+    cfg["token_url"] = cfg["token_url"].rstrip("/")
+    return cfg
+
+
+def effective_api_base(cfg: dict) -> str:
+    """沙箱模式优先；否则用 api_base，探针发现不通时由调用方切 fallback。"""
+    if cfg.get("sandbox"):
+        return "https://sandbox.api.sgroup.qq.com"
+    return str(cfg.get("api_base") or DEFAULTS["api_base"])
+
+
+def has_credentials(cfg: dict) -> bool:
+    return bool(str(cfg.get("appid") or "").strip()
+                and str(cfg.get("secret") or "").strip())

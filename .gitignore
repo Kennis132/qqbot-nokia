@@ -1,0 +1,36 @@
+# ---- 运行时数据：含 AppID/AppSecret、聊天记录、openid、访问日志 ----
+data/
+
+# ---- 打包产物 ----
+dist/
+*.zip
+
+# ---- Python 字节码与虚拟环境 ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# ---- 日志与运行时标记 ----
+*.log
+*.pid
+
+# ---- 数据库与事件归档 ----
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.jsonl
+
+# ---- 本地配置（示例文件必须保留）----
+config.json
+!config.example.json
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
