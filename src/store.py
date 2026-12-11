@@ -68,6 +68,18 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT DEFAULT ''
 );
+
+-- 群内其它机器人的名册：**自动学习**，不写进配置/仓库。
+-- 来源是真实事件 mentions[] 里 bot=True 的那一项（openid + 名字）。
+-- 为什么要落库而不是配置：openid 属于群成员标识，进仓库就是泄露；
+-- 而且新机器人进群后无需改配置，@ 一次就学会了。
+CREATE TABLE IF NOT EXISTS bots (
+    openid   TEXT PRIMARY KEY,
+    name     TEXT DEFAULT '',
+    conv     TEXT DEFAULT '',
+    cnt      INTEGER DEFAULT 1,
+    seen     INTEGER DEFAULT 0
+);
 """
 
 
@@ -460,6 +472,52 @@ class Store:
                 (key, str(value)),
             )
             self._db.commit()
+
+    # ------------------------------------------------------------ bots
+
+    def bot_learn(self, openid: str, name: str, conv: str = "") -> None:
+        """把「事件里出现过的另一个机器人」记进名册。
+
+        只从真实 mentions 里学，不猜：官方三元组 (member_openid, bot=True, is_you=False)
+        已经是权威判据。名字优先用最新一次出现的（群昵称会改）。
+        """
+        oid = str(openid or "").strip()
+        if not oid:
+            return
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO bots(openid,name,conv,cnt,seen) VALUES(?,?,?,1,?) "
+                "ON CONFLICT(openid) DO UPDATE SET "
+                "name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE bots.name END,"
+                "conv=CASE WHEN excluded.conv<>'' THEN excluded.conv ELSE bots.conv END,"
+                "cnt=bots.cnt+1, seen=excluded.seen",
+                (oid, str(name or "")[:16], str(conv or ""), int(time.time())),
+            )
+            self._db.commit()
+
+    def bots(self, conv: str = "") -> list[dict]:
+        """名册，按出现次数倒序。conv 非空时只返回该群见过的。"""
+        sql = "SELECT openid,name,conv,cnt,seen FROM bots"
+        args: tuple = ()
+        if conv:
+            sql += " WHERE conv=? OR conv=''"
+            args = (str(conv),)
+        sql += " ORDER BY cnt DESC, seen DESC"
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        return [{"openid": str(r["openid"]), "name": str(r["name"] or ""),
+                 "conv": str(r["conv"] or ""), "cnt": int(r["cnt"] or 0)}
+                for r in rows]
+
+    def bot_get(self, openid: str) -> dict:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT openid,name,conv,cnt FROM bots WHERE openid=?",
+                (str(openid or ""),)).fetchone()
+        if not row:
+            return {}
+        return {"openid": str(row["openid"]), "name": str(row["name"] or ""),
+                "conv": str(row["conv"] or ""), "cnt": int(row["cnt"] or 0)}
 
     def stats(self) -> dict:
         with self._lock:

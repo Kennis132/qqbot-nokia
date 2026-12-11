@@ -451,9 +451,12 @@ def main() -> int:
                   at_openid=BOT_ID)
     got = state.sent[-1]["params"] if state.sent else {}
     check("带 at → msg_type=2", got.get("msg_type") == 2, str(got)[:90])
-    check("带 at → content 用 qqbot-at-user 标签",
-          ('<qqbot-at-user id="%s" />' % BOT_ID) in str(got.get("content")),
-          str(got)[:90])
+    # 实测坑：`content` + msg_type=2 会被平台回「无效 markdown content」，
+    # 正文必须放在 markdown.content 里。这条断言就是钉死这个格式。
+    check("带 at → 正文放 markdown.content（不是 content）",
+          ('<qqbot-at-user id="%s" />' % BOT_ID) in str(got.get("markdown"))
+          and "content" not in got,
+          str(got)[:120])
 
     state.sent.clear()
     api.send_text("group", "G_AT", "普通", msg_id="MID2", msg_seq=1)
@@ -502,14 +505,109 @@ def main() -> int:
     check("冷却期内第二次不再发送", len(state.sent) == n_first,
           "%d → %d" % (n_first, len(state.sent)))
     last = state.sent[-1]["params"] if state.sent else {}
-    check("回复正文是配置的文本", "在" in str(last.get("content")),
-          str(last.get("content"))[:60])
+    check("回复正文是配置的文本", "在" in str(last.get("markdown")),
+          str(last.get("markdown"))[:60])
     check("回复里 @ 回提问者",
-          ('<qqbot-at-user id="U_AT" />' in str(last.get("content"))
+          ('<qqbot-at-user id="U_AT" />' in str(last.get("markdown"))
            and last.get("msg_type") == 2),
-          str(last)[:90])
+          str(last)[:110])
     cfg["at_reply_cooldown"] = 0
     app._AT_LAST.clear()
+
+    # ============================================================ D3 @ 其它机器人
+    print("\n[D3] 群里 @ 目标机器人（凯伊 / AL_1S）")
+    # 名册只能从真实 mentions 里学：is_you=False 且 bot=True 那一项。
+    # 这样 openid 既不进配置也不进仓库，新机器人 @ 一次就认得了。
+    AL = "BOT_OPENID_AL1S_0003"
+    BOT_G = "g:G2"
+    room = mock_bot.event(
+        "ATG_B1", "<@%s> /今日运势" % AL, group="G2", user="U9", nickname="阿肯",
+        mentions=[mock_bot.mention(AL, "AL_1S", is_you=False, bot=True)])
+    mb = events.parse_event("GROUP_MESSAGE_CREATE", room)
+    check("@ 别的 bot → at_bots 记到 openid 与名字",
+          bool(mb) and len(mb.get("at_bots") or []) == 1
+          and mb["at_bots"][0]["openid"] == AL
+          and mb["at_bots"][0]["name"] == "AL_1S",
+          str(mb and mb.get("at_bots")))
+    check("@ 别的 bot 自己不算被 @", bool(mb) and mb.get("at_me") == 0)
+
+    app.ingest(mb)
+    got_bots = st.bots(BOT_G)
+    check("入库后自动写进名册",
+          any(b["openid"] == AL for b in got_bots), str(got_bots)[:120])
+    check("名册能按 openid 反查名字", st.bot_get(AL).get("name") == "AL_1S",
+          str(st.bot_get(AL)))
+    check("陌生 openid 不在名册（用于白名单）", st.bot_get("NOT_A_BOT_XXXX") == {})
+
+    # markdown 图片：AL_1S 用 ![img](url) 回图，图不在 attachments 里
+    md_img = events.parse_event("GROUP_MESSAGE_CREATE", mock_bot.event(
+        "ATG_B2", "![img #133px #200px](https://example.invalid/a.jpg) 结尾",
+        group="G2", user="AL", nickname="AL_1S", bot=True))
+    check("markdown 图片被抽成图片附件",
+          bool(md_img) and len(md_img["images"]) == 1
+          and md_img["images"][0]["url"].endswith("a.jpg"),
+          str(md_img and md_img["images"]))
+    check("正文里不再留 ![img](...) 原文",
+          "![" not in str(md_img and md_img["text"]),
+          str(md_img and md_img["text"])[:80])
+    _md = render.md_plain("***标题***\n```html\nx\n```\n> 引用")
+    check("markdown 加粗/围栏/引用被降级成纯文本",
+          _md == "标题\nx\n引用", repr(_md))
+
+    # 页面：群会话要出现「@ 目标」选择框，且选项来自名册
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=" + BOT_G + "&au=0")
+    check("群会话页出现 @ 目标选择框", '<select name="to"' in txt(b),
+          txt(b)[:160])
+    check("选择框里是名册里的机器人",
+          ("bot:%s" % AL) in txt(b) and "AL_1S" in txt(b), txt(b)[:160])
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=u:U9&au=0")
+    check("私聊页不出现 @ 目标选择框", '<select name="to"' not in txt(b),
+          txt(b)[:160])
+
+    # 发送：选了目标 → 消息必须走 markdown（msg_type=2）并带 @ 标签
+    st.set_last_inbound(BOT_G, "DUPG", int(time.time()))
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q,
+                      form(k=BOT_G, text="/今日运势", to="bot:" + AL))
+    check("选了 @ 目标 → 302 且不报错",
+          s == 302 and "e=" not in h.get("Location", ""),
+          h.get("Location", "")[:80])
+    sent = state.sent[-1]["params"] if len(state.sent) > before else {}
+    check("发给机器人 → msg_type=2（markdown）", sent.get("msg_type") == 2,
+          str(sent)[:90])
+    check("发给机器人 → markdown.content 带 qqbot-at-user 标签",
+          ('<qqbot-at-user id="%s" />' % AL) in str(sent.get("markdown")),
+          str(sent)[:130])
+    check("发给机器人 → 正文原样保留（/命令不能被清洗掉）",
+          "/今日运势" in str(sent.get("markdown")), str(sent)[:130])
+    check("自己发的这条在页面上标明 @ 了谁",
+          any(m["is_self"] and m["text"].startswith("@AL_1S")
+              for m in st.messages(BOT_G, 10)),
+          str([m["text"][:20] for m in st.messages(BOT_G, 5)]))
+
+    # 白名单：页面参数是用户可改的，陌生 openid 一律拒绝
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q,
+                      form(k=BOT_G, text="x", to="bot:FAKE_OPENID_9999"))
+    loc = urllib.parse.unquote(h.get("Location", ""))
+    check("陌生 openid → 拒绝并提示", s == 302 and "名册" in loc, loc[:90])
+    check("陌生 openid → 一条都没发出去", len(state.sent) == before,
+          "%d → %d" % (before, len(state.sent)))
+
+    # 总开关：关掉后选择框和 @ 能力一起消失
+    cfg["bot_at"] = False
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=" + BOT_G + "&au=0")
+    check("bot_at=false → 不出现 @ 目标选择框", '<select name="to"' not in txt(b),
+          txt(b)[:120])
+    before = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q,
+                      form(k=BOT_G, text="关了就普通发", to="bot:" + AL))
+    loc = urllib.parse.unquote(h.get("Location", ""))
+    # 关掉开关后连伪造的 to=bot: 也不许放行 —— 否则等于留了个后门
+    check("bot_at=false → 伪造 @ 请求被拒且没发出去",
+          len(state.sent) == before and "名册" in loc,
+          "%d → %d  %s" % (before, len(state.sent), loc[:70]))
+    cfg["bot_at"] = True
 
     # ============================================================ F 页面
     print("\n[F] 页面与发送")

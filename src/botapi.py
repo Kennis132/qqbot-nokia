@@ -244,11 +244,17 @@ class BotAPI:
         官方文档（2026-10-26 更新）明确「群聊 @用户」**只支持 markdown 消息**，
         格式 `<qqbot-at-user id="member_openid" />`；旧的 `<@userid>` 即将弃用。
         用 msg_type=0 发这个标签，客户端只会当纯文本，不会渲染成 @。
+
+        **实测（2026-12-11，真凭据）—— 这里踩过一个坑**：
+        `{"content": "<qqbot-at-user …/> x", "msg_type": 2}` 平台直接回
+        「无效 markdown content」。正文必须放进 `markdown.content` 对象里：
+        `{"msg_type": 2, "markdown": {"content": "<qqbot-at-user …/> x"}}`，
+        同一条内容这样发就成功。
         """
         if at_openid:
-            body = {"content": '<qqbot-at-user id="%s" /> %s'
-                               % (at_openid, text or " "),
-                    "msg_type": 2}
+            body = {"msg_type": 2,
+                    "markdown": {"content": '<qqbot-at-user id="%s" /> %s'
+                                            % (at_openid, text or " ")}}
         else:
             body = {"content": text, "msg_type": 0}
         if msg_id:

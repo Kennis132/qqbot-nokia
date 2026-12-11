@@ -77,6 +77,10 @@ DEFAULTS: dict = {
     "at_reply_text": "在",        # 回复正文（会先清洗 markdown 特殊字符）
     "at_reply_mention": True,     # 回复里 @ 回提问者（需 markdown，可能触发平台审核更严）
     "at_reply_cooldown": 3,       # 同一会话最短间隔秒，防连点刷屏
+    # 群里**主动** @ 别的机器人（凯伊 / AL_1S）：页面上多一个「@ 目标」选择框。
+    # 名册不在这里配 —— openid 属于群成员标识，落库自动学习（表 bots），
+    # 这样既不会进仓库，新机器人 @ 一次就认得了。
+    "bot_at": True,
     # 数据目录：默认 <项目>/data。自检用它把 emoji/图片缓存指到临时目录。
     "data_dir": "",
 }
@@ -114,7 +118,7 @@ def load(path: str | Path | None = None) -> dict:
         cfg[key] = str(cfg.get(key) or "").strip()
     # JSON 的 true/false 不能被 int() 吃掉，单独兜布尔项
     for key in ("sandbox", "ws_enabled", "pin_c2c", "event_archive",
-                "at_reply", "at_reply_mention"):
+                "at_reply", "at_reply_mention", "bot_at"):
         val = cfg.get(key)
         cfg[key] = (str(val).lower() in ("1", "true", "yes", "on")
                     if isinstance(val, str) else bool(val))

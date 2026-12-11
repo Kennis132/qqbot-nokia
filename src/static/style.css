@@ -17,6 +17,7 @@ a{color:#0044aa;text-decoration:none}
 form{margin:5px 0}
 input.txt{width:168px;font-size:13px;border:1px solid #999;padding:2px}
 input.btn{font-size:13px}
+select.sel{width:168px;font-size:13px;margin-bottom:3px}
 .err{border:1px solid #c00;padding:4px;margin:5px 0;color:#900}
 .ok{border:1px solid #090;padding:4px;margin:5px 0}
 pre{white-space:pre-wrap;word-wrap:break-word;font-size:13px;margin:2px 0}

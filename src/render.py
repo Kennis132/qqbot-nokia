@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -41,6 +42,42 @@ def set_emoji_px(px: int) -> None:
 
 
 # ---------------------------------------------------------------- 富文本
+
+# 群里其他机器人（实测 AL_1S）回的是 **markdown**：`***加粗***`、```html 围栏、
+# `![img](url)`、`>` 引用。直接塞进 240px 页面就是一堆星号和反引号。
+# 这里只做「去标记、留内容」，不做真正的 markdown 排版（功能机不需要层级）。
+_MD_FENCE = re.compile(r"```[A-Za-z0-9_+-]*\n?|```")
+_MD_BOLD2 = re.compile(r"\*\*\*(.+?)\*\*\*", re.S)
+_MD_BOLD1 = re.compile(r"\*\*(.+?)\*\*", re.S)
+_MD_ITALIC = re.compile(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", re.S)
+_MD_IMG2 = re.compile(r"!\[[^\]]*\]\(\s*[^)\s]+\s*\)")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\(\s*[^)\s]+\s*\)")
+_MD_QUOTE = re.compile(r"(?m)^\s{0,3}>\s?")
+_MD_HEAD = re.compile(r"(?m)^\s{0,3}#{1,6}\s+")
+_MD_RULE = re.compile(r"(?m)^\s{0,3}([-*_])(?:\s*\1){2,}\s*$")
+
+
+def md_plain(text: str) -> str:
+    """把 markdown 降级成纯文本（保留文字内容，去掉标记）。
+
+    为什么不能只在「机器人发的消息」上做：库里没存 `bot_sender` 标记，
+    而 markdown 标记出现在人类消息里也无伤大雅（星号本来也不是正文）。
+    """
+    t = text or ""
+    if not t:
+        return t
+    t = _MD_FENCE.sub("", t)
+    t = _MD_IMG2.sub("[图片]", t)
+    t = _MD_LINK.sub(r"\1", t)
+    t = _MD_BOLD2.sub(r"\1", t)
+    t = _MD_BOLD1.sub(r"\1", t)
+    t = _MD_ITALIC.sub(r"\1", t)
+    t = _MD_QUOTE.sub("", t)
+    t = _MD_HEAD.sub("", t)
+    t = _MD_RULE.sub("", t)
+    return " ".join(t.split()) if "\n" not in t else "\n".join(
+        " ".join(line.split()) for line in t.split("\n"))
+
 
 def text_html(text: str, budget: int = 999, used: list | None = None) -> str:
     """文本 → HTML：emoji 换成小图片，其余转义。
@@ -254,7 +291,8 @@ def home_body(cfg: dict, convs: list[dict], unread: int,
 def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
               pages: int, total: int, err: str = "", info: str = "",
               auto_sec: int = 0, auto_off: bool = False,
-              draft: str = "", window_text: str = "") -> str:
+              draft: str = "", window_text: str = "",
+              bots: list[dict] | None = None) -> str:
     name = conv.get("name") or conv.get("conv") or "?"
     k = conv.get("conv", "")
     out = [_head(cfg.get("title") or "QQ 机器人", clip(name, 12))]
@@ -296,7 +334,7 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
         if key:
             # 有图就别再显示 [图片] 文字占位，否则「图片」两字和图片本身重复
             raw_text = raw_text.replace("[图片]", "", 1).strip()
-        body = text_html(raw_text, budget=remaining, used=used)
+        body = text_html(md_plain(raw_text), budget=remaining, used=used)
         out.append('<div class="msg"><span class="who %s">%s</span> '
                    '<span class="tm">%s</span><br><div class="tx">%s</div></div>' % (
                        cls, esc(clip(who, 12)),
@@ -319,6 +357,17 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
     # 输入区：value 回填草稿，这样点选的表情不会丢（零 JS 无法直接写进输入框）
     out.append('<form method="post" action="%s">' % url("/send"))
     out.append('<input type="hidden" name="k" value="%s">' % esc(k))
+    # 「@ 谁」选择器：零 JS 只能靠 <select>（Opera Mini 4.4 走系统原生选择框）。
+    # 群里不 @ 别的机器人，它们根本不会理你 —— @AL_1S 才会出运势图。
+    if bots:
+        out.append('<div class="dim">@ 目标：不选＝只说给群里人看</div>')
+        out.append('<select name="to" class="sel">')
+        out.append('<option value="">不 @</option>')
+        for b in bots[:6]:
+            out.append('<option value="bot:%s">@%s</option>' % (
+                esc_attr(b.get("openid") or ""),
+                esc(clip(b.get("name") or "机器人", 8))))
+        out.append("</select>")
     out.append('<input type="text" class="txt" name="text" maxlength="%d" size="22" '
                'value="%s">' % (int(cfg.get("message_limit") or 500),
                                 esc_attr(draft)))

@@ -118,6 +118,14 @@ def ingest(msg: dict) -> bool:
         # 被动回复只能基于「最近一条入站消息」，必须持久化（重启后窗口仍有效）
         ST.set_last_inbound(conv, str(msg.get("msg_id") or ""),
                             int(msg.get("ts") or time.time()))
+        # 同一条消息 @ 了哪些**别的**机器人 → 顺手写进名册。
+        # 这是「@凯伊 / @AL_1S」的 openid 唯一来源：真实事件，不猜不写死。
+        for b in (msg.get("at_bots") or []):
+            try:
+                ST.bot_learn(str(b.get("openid") or ""),
+                             str(b.get("name") or ""), conv)
+            except Exception:                            # noqa: BLE001
+                pass
     return stored
 
 
@@ -290,8 +298,10 @@ def deliver(k: str, text: str, data: bytes | None = None,
       私聊侧可用（连发 6 条全成功）。
     所以降级链按会话类型分开，且本地窗口只作提示、**从不拦截**。
 
-    `at_openid` 只作用于**被动回复**那一档：主动/唤醒发 @ 平台不支持，
-    而且 @ 的语义本来就是「回刚才那个人」。
+    `at_openid` 三条通道都带。**群里 @ 只认 markdown 消息**（msg_type=2 +
+    `<qqbot-at-user id="member_openid" />`），所以只要有 @ 就整体改走 markdown。
+    实测（2026-12-11）：@ 别的机器人是本项目「让凯伊 / AL_1S 干活」的唯一手段 ——
+    不 @ 它们，它们在群里不会理你。
     """
     kind, peer = conv_parts(k)
     info = ""
@@ -300,11 +310,15 @@ def deliver(k: str, text: str, data: bytes | None = None,
         if not ok:
             return False, err or "上传失败"
     tries: list[tuple[str, str]] = []      # (通道名, 错误)
+    # 注意别叫 base：下面去重自愈里 base 是「时间戳基数」，重名会把 dict 覆盖成 int
+    atkw: dict = {"at_openid": at_openid} if at_openid else {}
 
     def send(channel: str, **kw) -> bool:
         if data is None:
+            kw.update(atkw)                  # at 只对文本消息有意义
             ok, _i, err = API.send_text(kind, peer, text, **kw)
         else:
+            # 图片消息不支持 @（平台侧 @ 仅 markdown 文本可用），照旧发图
             ok, _i, err = API.send_media(kind, peer, info, **kw)
         if not ok:
             tries.append((channel, err or "失败"))
@@ -314,8 +328,6 @@ def deliver(k: str, text: str, data: bytes | None = None,
     mid, _ts = ST.get_last_inbound(k)
     if mid:
         kw = {"msg_id": mid, "msg_seq": ST.next_seq(k, mid)}
-        if at_openid:
-            kw["at_openid"] = at_openid
         if send("被动", **kw):
             return True, ""
         err0 = tries[-1][1]
@@ -670,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ 发送（核心）
 
-    def _deliver_text(self, k: str, text: str) -> tuple[bool, str]:
+    def _deliver_text(self, k: str, text: str, at_openid: str = "") -> tuple[bool, str]:
         """发文本。三级降级：被动回复 → 唤醒（仅 c2c）→ 主动消息。
 
         实测（2026-11-28，真凭据）：
@@ -681,11 +693,12 @@ class Handler(BaseHTTPRequestHandler):
           私聊侧可用（连发 6 条全成功）。
         所以降级链按会话类型分开，且本地窗口只作提示、**从不拦截**。
         """
-        return self._deliver(k, text, None)
+        return self._deliver(k, text, None, at_openid=at_openid)
 
-    def _deliver(self, k: str, text: str, data: bytes | None) -> tuple[bool, str]:
+    def _deliver(self, k: str, text: str, data: bytes | None,
+                 at_openid: str = "") -> tuple[bool, str]:
         """页面发消息的入口。实现在模块级 deliver()，后台 @ 回复线程也用同一份。"""
-        return deliver(k, text, data)
+        return deliver(k, text, data, at_openid=at_openid)
 
     def _deliver_media(self, k: str, data: bytes) -> tuple[bool, str]:
         """发图片。与文本走同一套三级降级，只是多了一步上传。"""
@@ -771,7 +784,10 @@ class Handler(BaseHTTPRequestHandler):
                                 err=self._one(qs, "e"),
                                 info=self._one(qs, "n"),
                                 auto_sec=auto_sec, auto_off=auto_off,
-                                draft=ST.get_draft(k), window_text=window_text)
+                                draft=ST.get_draft(k), window_text=window_text,
+                                bots=(ST.bots(k) if (
+                                    conv.get("kind") == "group"
+                                    and CFG.get("bot_at", True)) else []))
         self._html(200, "chat", (conv.get("name") or "会话"), body, refresh=refresh)
 
     def _peers(self, qs: dict) -> None:
@@ -840,7 +856,19 @@ class Handler(BaseHTTPRequestHandler):
         text = compat.clean_text(form.get("text"))[:int(CFG.get("message_limit") or 500)]
         if not text:
             return self._redirect("/c?" + render.Q(k=k, e="消息是空的"))
-        ok, err = self._deliver_text(k, text)
+        # 「发给谁」：空 = 不 @；bot:<openid> = @ 群里某个机器人（凯伊 / AL_1S）
+        target = str(form.get("to") or "").strip()
+        at_openid, at_name, shown = "", "", text
+        if target.startswith("bot:"):
+            at_openid = target[4:]
+            # 白名单：只认名册里学到过的 openid。页面参数是用户可改的，
+            # 不校验就等于让任何人拿这个 bot 去 @ 任意 openid。
+            bot = ST.bot_get(at_openid) if (ST and CFG.get("bot_at", True)) else {}
+            if not bot:
+                return self._redirect("/c?" + render.Q(k=k, e="这个机器人不在名册里"))
+            at_name = bot.get("name") or ("bot" + at_openid[-4:])
+            shown = ("@%s %s" % (at_name, text))[:int(CFG.get("message_limit") or 500)]
+        ok, err = self._deliver_text(k, text, at_openid=at_openid)
         if not ok:
             return self._redirect("/c?" + render.Q(k=k, e=err))
         kind, peer = conv_parts(k)
@@ -848,7 +876,8 @@ class Handler(BaseHTTPRequestHandler):
             "msg_id": "local-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3)),
             "conv": k, "kind": kind, "peer": peer,
             "sender_id": "bot", "sender_name": "我", "is_self": 1,
-            "text": compat.hard_wrap(text), "ts": int(time.time()),
+            # 页面要能看出「这条是 @ 了谁才发出去的」，否则回来一堆回复莫名其妙
+            "text": compat.hard_wrap(shown), "ts": int(time.time()),
         }, unread_delta=0)
         ST.clear_draft(k)
         return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))
@@ -904,6 +933,10 @@ def main() -> int:
             cfg.get("at_reply_text") or "在",
             "，@ 回提问者" if cfg.get("at_reply_mention") else ""))
         if cfg.get("at_reply") else "关"))
+    if cfg.get("bot_at"):
+        _names = "、".join(b.get("name") or b.get("openid", "")[-4:]
+                           for b in st.bots()[:8]) or "（空，等 @ 一次自动学）"
+        sys.stderr.write("群内 @ 目标机器人：开，名册 %s\n" % _names)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

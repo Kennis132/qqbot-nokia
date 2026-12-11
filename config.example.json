@@ -38,5 +38,6 @@
   "at_reply_text": "在",
   "at_reply_mention": true,
   "at_reply_cooldown": 3,
+  "bot_at": true,
   "data_dir": ""
 }

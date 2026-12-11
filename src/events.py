@@ -29,6 +29,9 @@ _MENTION = re.compile(r"<@!?[0-9A-Za-z_-]+>")
 _EMOJI_TAG = re.compile(r"<emoji:[^>]*>")
 
 _IMG_TYPES = ("image/",)
+# markdown 图片：![alt](url) —— 群里别的机器人（实测 AL_1S）用 markdown 回图，
+# 图不在 attachments 里，只在这个语法中。不抓出来，手机端就只剩一坨文字。
+_MD_IMG = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^\s)]+)\s*\)")
 
 
 def parse_ts(raw) -> int:
@@ -176,10 +179,15 @@ def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
     text = clean_content(str(data.get("content") or ""))
     atts = classify_attachments(data.get("attachments"))
     images = [a for a in atts if a["kind"] == "image"]
+    # markdown 图片（别的机器人常用）：抽成图片附件，正文里留 [图片] 占位
+    for url in _MD_IMG.findall(str(data.get("content") or "")):
+        if all(a.get("url") != url for a in images):
+            images.append({"url": url, "kind": "image"})
+    text = _MD_IMG.sub(" ", text)
     # 非图片附件在正文里留占位；图片交给渲染层出图
     extra = [_label_for(a["kind"]) for a in atts if a["kind"] != "image"]
     if images:
-        text = (text + " [图片]").strip() if text else "[图片]"
+        text = (text + " [图片]").strip() if text.strip() else "[图片]"
     if extra:
         text = (text + " " + "".join(extra)).strip()
     if not text:
@@ -209,6 +217,10 @@ def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
             ev == "GROUP_AT_MESSAGE_CREATE"
             or any(m["is_you"] for m in at_list))) else 0,
         "at_list": at_list,
+        # 群里**别的**机器人（is_you=False 且 bot=True）。调用方据此自动学名册，
+        # 这样「@凯伊 / @AL_1S」的目标 openid 不用写进配置、更不用进仓库。
+        "at_bots": [{"openid": m["openid"], "name": m["name"]}
+                    for m in at_list if m["bot"] and not m["is_you"]],
         # 群里其他机器人（实测 author.bot=True）。只标记、不过滤。
         "bot_sender": 1 if author.get("bot") else 0,
     }
