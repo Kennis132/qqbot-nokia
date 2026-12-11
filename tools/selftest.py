@@ -609,6 +609,35 @@ def main() -> int:
           "%d → %d  %s" % (before, len(state.sent), loc[:70]))
     cfg["bot_at"] = True
 
+    # ============================================================ G 记录顺序
+    # 实测踩过的错位：同一秒内「我发的」和「对方刚发的」都 ts 相同，
+    # 旧排序第二键是 msg_id（`local-` 小写 l vs `ROBOT1.0_` 大写 R），
+    # 字典序把我发的推到对方出图之后。这里钉死为「按入库顺序」。
+    print("\n[G] 聊天记录顺序")
+    GKEY = "g:ORDER0000000000000000000000000"
+    base = int(time.time())
+    seq_ids = [("ROBOT1.0_AAA", "凯伊", 0),
+               ("local-3-bbb", "我", 1),
+               ("ROBOT1.0_ZZZ", "凯伊", 0)]
+    for mid, who, slf in seq_ids:
+        app.ST.put_message({"msg_id": mid, "conv": GKEY, "kind": "group",
+                            "peer": GKEY[2:], "sender_name": who,
+                            "is_self": slf, "text": mid, "ts": base},
+                           unread_delta=0)
+    got = [m["msg_id"] for m in app.ST.messages(GKEY, 10)]
+    check("同秒 3 条按入库顺序排（不按 msg_id 字典序）",
+          got == [x[0] for x in seq_ids], str(got))
+    # 字典序对照：证明这条断言真能抓到旧 bug（旧规则下 local- 会挤到最前）
+    by_id = [m["msg_id"] for m in reversed(app.ST._db.execute(
+        "SELECT msg_id FROM messages WHERE conv=? "
+        "ORDER BY ts DESC, msg_id DESC", (GKEY,)).fetchall())]
+    check("旧排序键确实会把 local- 排错（反向用例）", by_id != got, str(by_id))
+    p1 = [m["msg_id"] for m in app.ST.messages(GKEY, 2, 0)]
+    p2 = [m["msg_id"] for m in app.ST.messages(GKEY, 2, 2)]
+    check("同秒消息翻页不重复", not (set(p1) & set(p2)), "%s | %s" % (p1, p2))
+    check("同秒消息翻页不漏",
+          sorted(p1 + p2) == sorted([x[0] for x in seq_ids]), "%s | %s" % (p1, p2))
+
     # ============================================================ F 页面
     print("\n[F] 页面与发送")
     s, h, b = request("GET", BASE + "/healthz")

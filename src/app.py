@@ -658,6 +658,7 @@ class Handler(BaseHTTPRequestHandler):
         data = emo.render_sticker(ch, px, int(CFG.get("image_quality") or 62) + 10)
         if not data:
             return self._redirect("/em?" + render.Q(k=k, e="服务端渲染失败"))
+        t0 = int(time.time())            # 同 _send_msg：用开始时刻，别用往返结束时刻
         ok, err = self._deliver_media(k, data)
         if not ok:
             return self._redirect("/em?" + render.Q(k=k, e=err or "发送失败"))
@@ -676,7 +677,7 @@ class Handler(BaseHTTPRequestHandler):
             "msg_id": "local-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3)),
             "conv": k, "kind": kind, "peer": peer,
             "sender_id": "bot", "sender_name": "我", "is_self": 1,
-            "text": "[图片]", "media": key, "ts": int(time.time()),
+            "text": "[图片]", "media": key, "ts": t0,
         }, unread_delta=0)
         return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))
 
@@ -856,6 +857,10 @@ class Handler(BaseHTTPRequestHandler):
         text = compat.clean_text(form.get("text"))[:int(CFG.get("message_limit") or 500)]
         if not text:
             return self._redirect("/c?" + render.Q(k=k, e="消息是空的"))
+        # 入库时间用「开始发送」的时刻，不用往返结束后的时刻。
+        # 发送最坏要走三级降级、好几次 HTTP（实测 3 秒以上），用结束时刻会把
+        # 我这条推到「对方刚回的几条」后面，页面就成了「它先说、我才说」。
+        t0 = int(time.time())
         # 「发给谁」：空 = 不 @；bot:<openid> = @ 群里某个机器人（凯伊 / AL_1S）
         target = str(form.get("to") or "").strip()
         at_openid, at_name, shown = "", "", text
@@ -877,7 +882,7 @@ class Handler(BaseHTTPRequestHandler):
             "conv": k, "kind": kind, "peer": peer,
             "sender_id": "bot", "sender_name": "我", "is_self": 1,
             # 页面要能看出「这条是 @ 了谁才发出去的」，否则回来一堆回复莫名其妙
-            "text": compat.hard_wrap(shown), "ts": int(time.time()),
+            "text": compat.hard_wrap(shown), "ts": t0,
         }, unread_delta=0)
         ST.clear_draft(k)
         return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))

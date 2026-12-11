@@ -260,13 +260,21 @@ class Store:
             self._db.commit()
 
     def messages(self, conv: str, limit: int, offset: int = 0) -> list[dict]:
-        """取最近一页，返回时间正序（旧在上、新在下）。"""
+        """取最近一页，返回时间正序（旧在上、新在下）。
+
+        二级排序键必须是 `rowid`（入库顺序），**不能是 `msg_id`**：
+        msg_id 是随机字符串，字典序与时间毫无关系 —— 入站是
+        `ROBOT1.0_…`（大写 R 开头），本地发送是 `local-…`（小写 l 开头），
+        `msg_id DESC` 会让 `local-` 永远排在 `ROBOT` 前面，
+        同秒内「我发的消息」和「对方刚发的消息」必然错位（实测 2026-12-11）。
+        rowid 自增且反映真实到达顺序，同秒多条也稳定，OFFSET 翻页不重复不漏。
+        """
         limit = max(1, min(50, int(limit)))
         offset = max(0, int(offset))
         with self._lock:
             rows = self._db.execute(
                 "SELECT * FROM messages WHERE conv=? "
-                "ORDER BY ts DESC, msg_id DESC LIMIT ? OFFSET ?",
+                "ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?",
                 (conv, limit, offset),
             ).fetchall()
         return [dict(r) for r in reversed(rows)]
