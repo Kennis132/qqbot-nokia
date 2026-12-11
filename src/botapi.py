@@ -230,7 +230,8 @@ class BotAPI:
         return "/v2/%s/%s/%s" % (seg, peer, suffix)
 
     def send_text(self, kind: str, peer: str, text: str,
-                  msg_id: str = "", msg_seq: int = 0, wakeup: bool = False):
+                  msg_id: str = "", msg_seq: int = 0, wakeup: bool = False,
+                  at_openid: str = ""):
         """发文本。返回 (ok, id, err)。
 
         三条通道，由调用方决定用哪条：
@@ -238,8 +239,18 @@ class BotAPI:
         - `wakeup=True`（仅 c2c） → 唤醒消息：用户发起过一次后 30 天内可周期性发，
                                     不消耗主动消息额度（实测 2026-11-28 可用）
         - 都不带                 → 主动消息（群侧实测无权限，私聊侧实测可用）
+
+        `at_openid` 非空时改用 **markdown 消息（msg_type=2）**：
+        官方文档（2026-10-26 更新）明确「群聊 @用户」**只支持 markdown 消息**，
+        格式 `<qqbot-at-user id="member_openid" />`；旧的 `<@userid>` 即将弃用。
+        用 msg_type=0 发这个标签，客户端只会当纯文本，不会渲染成 @。
         """
-        body = {"content": text, "msg_type": 0}
+        if at_openid:
+            body = {"content": '<qqbot-at-user id="%s" /> %s'
+                               % (at_openid, text or " "),
+                    "msg_type": 2}
+        else:
+            body = {"content": text, "msg_type": 0}
         if msg_id:
             body["msg_id"] = msg_id
             body["msg_seq"] = int(msg_seq or 1)

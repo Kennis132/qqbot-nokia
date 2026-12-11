@@ -35,9 +35,11 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -183,14 +185,23 @@ def on_ws_event(name: str, data: dict) -> None:
         msg = events.parse_event(name, data,
                                  text_limit=int(CFG.get("message_limit") or 500))
         if msg:
-            ingest(msg)
+            stored = ingest(msg)
             # 事件名必须一并记下来：`GROUP_AT_MESSAGE_CREATE` 与
             # `GROUP_MESSAGE_CREATE` 都算群消息，但前者是 @ 触发、后者是全量。
             # 曾经只记时间不记名字，导致"群里到底 @ 没 @ 就收得到"这件事查无可查。
             ST.meta_set("last_event", "%s %s" % (
                 name, time.strftime("%m-%d %H:%M:%S")))
-            sys.stderr.write("[ev] %s %s\n" % (
-                name, time.strftime("%H:%M:%S")))
+            sys.stderr.write("[ev] %s %s%s\n" % (
+                name, time.strftime("%H:%M:%S"),
+                ("  @" + str(msg.get("sender_name") or ""))
+                if msg.get("at_me") else ""))
+            # 被 @ 就回一句。只在**新消息**上做：官方同一 msg_id 可能重复推送，
+            # ingest 靠主键去重返回 False，双推不会回两遍。
+            if stored and msg.get("at_me") and CFG.get("at_reply"):
+                try:
+                    _AT_Q.put_nowait(msg)
+                except queue.Full:
+                    sys.stderr.write("[at] 队列满，丢弃本条\n")
         elif events.is_pingable(name, data):
             # 入群/加好友：只记一笔，让状态页能看到
             ST.meta_set("last_notice", "%s %s" % (
@@ -262,6 +273,137 @@ def reply_window(k: str) -> tuple[int, int]:
 
 def url_back() -> str:
     return "/" + ("?" + render.Q() if render.token() else "")
+
+
+def deliver(k: str, text: str, data: bytes | None = None,
+            at_openid: str = "") -> tuple[bool, str]:
+    """发送统一入口（模块级，页面和后台 @ 回复线程共用）。
+
+    data 为 None 走文本，否则先上传再发图片。
+    三级降级：被动回复 → 唤醒（仅 c2c）→ 主动消息。
+
+    实测（2026-11-28，真凭据）：
+    - 被动回复：群聊窗口比文档的 5 分钟宽（390 秒前的 msg_id 仍成功）；
+    - 唤醒 `is_wakeup`：**私聊可用**，用户发起过一次后 30 天内可周期性发，
+      且不消耗主动消息额度 —— 私聊「随时能回」主要靠它；
+    - 主动消息：**群侧无权限**（平台原话「主动消息失败, 无权限」），
+      私聊侧可用（连发 6 条全成功）。
+    所以降级链按会话类型分开，且本地窗口只作提示、**从不拦截**。
+
+    `at_openid` 只作用于**被动回复**那一档：主动/唤醒发 @ 平台不支持，
+    而且 @ 的语义本来就是「回刚才那个人」。
+    """
+    kind, peer = conv_parts(k)
+    info = ""
+    if data is not None:
+        ok, info, err = API.upload_media(kind, peer, data, file_type=1)
+        if not ok:
+            return False, err or "上传失败"
+    tries: list[tuple[str, str]] = []      # (通道名, 错误)
+
+    def send(channel: str, **kw) -> bool:
+        if data is None:
+            ok, _i, err = API.send_text(kind, peer, text, **kw)
+        else:
+            ok, _i, err = API.send_media(kind, peer, info, **kw)
+        if not ok:
+            tries.append((channel, err or "失败"))
+        return ok
+
+    # ① 被动回复：只要有入站 msg_id 就先试，不看本地窗口
+    mid, _ts = ST.get_last_inbound(k)
+    if mid:
+        kw = {"msg_id": mid, "msg_seq": ST.next_seq(k, mid)}
+        if at_openid:
+            kw["at_openid"] = at_openid
+        if send("被动", **kw):
+            return True, ""
+        err0 = tries[-1][1]
+        if _dup_err(err0):
+            # 本地计数落后于平台的去重记录 → 跳到时间戳基数重试（两次机会）
+            base = int(time.time()) % 100000
+            for jump in (base, base + 500):
+                kw["msg_seq"] = ST.bump_seq(k, mid, jump)
+                if send("被动", **kw):
+                    return True, ""
+                if not _dup_err(tries[-1][1]):
+                    break
+            err0 = tries[-1][1]
+        # 非窗口类错误（内容违规等）再降级只会重复发，直接报错
+        if not _window_err(err0) and not _dup_err(err0):
+            return False, err0
+
+    # ② 唤醒：仅私聊。不过它有区间配额，用完就退避，别每次白试
+    global _WAKE_COOL_UNTIL
+    if kind == "c2c" and time.time() >= _WAKE_COOL_UNTIL:
+        if send("唤醒", wakeup=True):
+            return True, ""
+        if _wake_quota_err(tries[-1][1]):
+            _WAKE_COOL_UNTIL = time.time() + int(
+                CFG.get("wakeup_cooldown_sec") or 21600)
+
+    # ③ 主动消息
+    if send("主动"):
+        return True, ""
+
+    # 全失败 → 挑最有用的一条错误给用户看
+    names = {"主动": 1, "唤醒": 2, "被动": 3}
+    best = sorted(tries, key=lambda x: names.get(x[0], 9))[0][1]
+    if kind == "group" and "无权限" in best:
+        return False, "群未开「主动回复权限」，需在群设置里打开，或等对方再发一条"
+    return False, best or "发送失败"
+
+
+# ------------------------------------------------------ 群内 @ 自动回复（「激活」）
+#
+# 为什么必须异步入队：on_ws_event 跑在 botws 的 WebSocket 读循环里，
+# 在里面直接发 HTTP 会卡住收包 → 心跳超时 → 掉线。所以只入队，由独立线程发。
+
+_AT_Q: "queue.Queue[dict]" = queue.Queue(maxsize=200)
+_AT_LAST: dict = {}                       # conv -> 上次回复时间，防连点刷屏
+_AT_LOCK = threading.Lock()
+
+
+def _md_safe(text: str) -> str:
+    """清洗 markdown 特殊字符。
+
+    回复带 @ 时必须走 msg_type=2（markdown），否则 @ 标签不渲染。但正文里的
+    `# * _ ` [ ] > | ~` 会被 QQ 当格式标记，在 240px 的群里显示成一坨。
+    统一降级成空格，再压掉多余空白。
+    """
+    out = "".join(" " if ch in "#*_`[]()~|>" else ch for ch in (text or ""))
+    return " ".join(out.split())[:200]
+
+
+def at_reply(msg: dict) -> None:
+    """被 @ 时回一句。调用方已判定 at_me，这里只管发。"""
+    k = str(msg.get("conv") or "")
+    if not k:
+        return
+    cool = int(CFG.get("at_reply_cooldown") or 0)
+    now = time.time()
+    with _AT_LOCK:
+        if cool > 0 and now - _AT_LAST.get(k, 0.0) < cool:
+            sys.stderr.write("[at] 冷却中（%ds 内已回过），跳过\n" % cool)
+            return
+        _AT_LAST[k] = now
+    text = _md_safe(str(CFG.get("at_reply_text") or "")) or "在"
+    # 群里 @用户 要填 member_openid，消息里的 sender_id 正是它
+    at = str(msg.get("sender_id") or "") if CFG.get("at_reply_mention") else ""
+    ok, err = deliver(k, text, None, at_openid=at)
+    sys.stderr.write("[at] %s %s → %s\n" % (
+        "已回" if ok else "失败", msg.get("sender_name") or "?", err or "ok"))
+
+
+def _at_worker(n: int) -> None:
+    while True:
+        msg = _AT_Q.get()
+        try:
+            at_reply(msg)
+        except Exception as exc:                        # noqa: BLE001
+            sys.stderr.write("[at] worker%d 异常：%s\n" % (n, exc))
+        finally:
+            _AT_Q.task_done()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -542,63 +684,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._deliver(k, text, None)
 
     def _deliver(self, k: str, text: str, data: bytes | None) -> tuple[bool, str]:
-        """发送统一入口。data 为 None 走文本，否则先上传再发图片。"""
-        kind, peer = conv_parts(k)
-        info = ""
-        if data is not None:
-            ok, info, err = API.upload_media(kind, peer, data, file_type=1)
-            if not ok:
-                return False, err or "上传失败"
-        tries: list[tuple[str, str]] = []      # (通道名, 错误)
-
-        def send(channel: str, **kw) -> bool:
-            if data is None:
-                ok, _i, err = API.send_text(kind, peer, text, **kw)
-            else:
-                ok, _i, err = API.send_media(kind, peer, info, **kw)
-            if not ok:
-                tries.append((channel, err or "失败"))
-            return ok
-
-        # ① 被动回复：只要有入站 msg_id 就先试，不看本地窗口
-        mid, _ts = ST.get_last_inbound(k)
-        if mid:
-            seq = ST.next_seq(k, mid)
-            if send("被动", msg_id=mid, msg_seq=seq):
-                return True, ""
-            err0 = tries[-1][1]
-            if _dup_err(err0):
-                # 本地计数落后于平台的去重记录 → 跳到时间戳基数重试（两次机会）
-                base = int(time.time()) % 100000
-                for jump in (base, base + 500):
-                    if send("被动", msg_id=mid, msg_seq=ST.bump_seq(k, mid, jump)):
-                        return True, ""
-                    if not _dup_err(tries[-1][1]):
-                        break
-                err0 = tries[-1][1]
-            # 非窗口类错误（内容违规等）再降级只会重复发，直接报错
-            if not _window_err(err0) and not _dup_err(err0):
-                return False, err0
-
-        # ② 唤醒：仅私聊。不过它有区间配额，用完就退避，别每次白试
-        global _WAKE_COOL_UNTIL
-        if kind == "c2c" and time.time() >= _WAKE_COOL_UNTIL:
-            if send("唤醒", wakeup=True):
-                return True, ""
-            if _wake_quota_err(tries[-1][1]):
-                _WAKE_COOL_UNTIL = time.time() + int(
-                    CFG.get("wakeup_cooldown_sec") or 21600)
-
-        # ③ 主动消息
-        if send("主动"):
-            return True, ""
-
-        # 全失败 → 挑最有用的一条错误给用户看
-        names = {"主动": 1, "唤醒": 2, "被动": 3}
-        best = sorted(tries, key=lambda x: names.get(x[0], 9))[0][1]
-        if kind == "group" and "无权限" in best:
-            return False, "群未开「主动回复权限」，需在群设置里打开，或等对方再发一条"
-        return False, best or "发送失败"
+        """页面发消息的入口。实现在模块级 deliver()，后台 @ 回复线程也用同一份。"""
+        return deliver(k, text, data)
 
     def _deliver_media(self, k: str, data: bytes) -> tuple[bool, str]:
         """发图片。与文本走同一套三级降级，只是多了一步上传。"""
@@ -801,11 +888,22 @@ def main() -> int:
         WS = botws.BotWS(api, cfg, on_ws_event)
         WS.start()
 
+    # 群内 @ 回复线程：on_ws_event 只入队，真正发送在这里（两个够用，一次回复秒级）
+    if cfg.get("at_reply"):
+        for _i in range(2):
+            threading.Thread(target=_at_worker, args=(_i,),
+                             name="at-%d" % _i, daemon=True).start()
+
     sys.stderr.write("bot-nokia 已启动： http://%s:%d/\n" % (host, port))
     sys.stderr.write("AppID：%s  接口：%s  页面口令：%s  WebSocket：%s\n" % (
         cfg.get("appid") or "未配置", config.effective_api_base(cfg),
         "开" if cfg.get("access_code") else "关",
         "连" if WS else "关"))
+    sys.stderr.write("群内 @ 自动回复：%s\n" % (
+        ("开，正文「%s」%s" % (
+            cfg.get("at_reply_text") or "在",
+            "，@ 回提问者" if cfg.get("at_reply_mention") else ""))
+        if cfg.get("at_reply") else "关"))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

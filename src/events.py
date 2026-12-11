@@ -107,6 +107,35 @@ def _display_name(author: dict) -> str:
     return ""
 
 
+def mentions_of(data: dict) -> list[dict]:
+    """把 mentions 规范化。**这是判断「有没有 @ 机器人」的唯一可靠判据。**
+
+    实测（2026-12-11，真群真事件）：
+    - 群开了「接收全部消息」后，连 @ 机器人都走 `GROUP_MESSAGE_CREATE`，
+      `GROUP_AT_MESSAGE_CREATE` 根本不出现 → 不能只认事件名；
+    - content 里保留 `<@openid>` 原文（文档说 GROUP_AT 会剥前缀，全量事件不剥）；
+    - QQ 偶尔把 `<@openid>` 改写成纯文本 `[@名字]` → **正则必漏**；
+    - `mentions[].is_you` 精确到布尔，@ 别的 bot 时是 False，不会误触发。
+    所以判定顺序：mentions.is_you ＞ 事件名；不解析 content。
+    """
+    out: list[dict] = []
+    raw = data.get("mentions") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return out
+    for m in raw:
+        if not isinstance(m, dict):
+            continue
+        out.append({
+            "openid": str(m.get("member_openid") or m.get("id") or ""),
+            "name": clean_text(str(m.get("member_nickname")
+                                   or m.get("username") or ""))[:16],
+            "is_you": bool(m.get("is_you")),
+            "bot": bool(m.get("bot")),
+            "scope": str(m.get("scope") or ""),      # all / single
+        })
+    return out
+
+
 def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
     """把 WS 事件规范化成 store.put_message 能吃的结构。
 
@@ -123,6 +152,7 @@ def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
         return None
     author = data.get("author") if isinstance(data.get("author"), dict) else {}
     ts = parse_ts(data.get("timestamp"))
+    at_list = mentions_of(data)
 
     if ev.startswith("GROUP"):
         gid = str(data.get("group_openid") or "").strip()
@@ -173,6 +203,14 @@ def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
         "images": images,
         "ts": ts,
         "ev": str(name or ""),               # 事件名：区分 @ 触发与群全量
+        # @ 判定：群场景下 mentions.is_you 最可靠（实测），事件名只作兼容兜底。
+        # 未开全量模式的群才会推 GROUP_AT_MESSAGE_CREATE，此时 content 已被剥离 @。
+        "at_me": 1 if (ev.startswith("GROUP") and (
+            ev == "GROUP_AT_MESSAGE_CREATE"
+            or any(m["is_you"] for m in at_list))) else 0,
+        "at_list": at_list,
+        # 群里其他机器人（实测 author.bot=True）。只标记、不过滤。
+        "bot_sender": 1 if author.get("bot") else 0,
     }
 
 

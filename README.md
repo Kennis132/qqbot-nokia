@@ -125,6 +125,41 @@ tunnel.bat         # Cloudflare Quick Tunnel，用完即关
   撞了就**跳到时间戳基数重试**（`ST.bump_seq`），不能直接报错，否则重装后首条回复永远发不出。
 - **只有窗口类错误才降级**。内容违规、`msg_seq` 冲突这类错误若也降级，等于把同一条消息重复发。
 
+### 群内 @ 自动回复（「激活」）
+
+群里 @ 机器人就自动回一句（默认「在」），回的时候还会 @ 回提问者。
+
+**判据只有一条能用：`mentions[].is_you`。** 2026-12-11 真群实测：
+
+| 事实 | 实测结果 |
+|---|---|
+| 群开了「接收全部消息」后，@ 机器人推哪个事件 | **`GROUP_MESSAGE_CREATE`**，`GROUP_AT_MESSAGE_CREATE` 根本不出现 |
+| `content` 里的 @ 长什么样 | `<@机器人openid>`，**不剥离**（文档说 GROUP_AT 会剥前缀，全量事件不剥） |
+| `mentions[].is_you` | **`true`**；@ 别的 bot 时是 `false`，不会误触发 |
+| 只靠正则匹配 `<@openid>` | **不可靠** —— QQ 会把 bot 发出的 @ 改写成纯文本 `[@名字]` |
+
+所以 `src/events.py` 只认 `mentions.is_you`，`GROUP_AT_MESSAGE_CREATE` 仅作兼容分支
+（未开全量模式的群会用到）。`content` 里的标记在入库前就剥掉，页面显示的是干净正文。
+
+**发送侧有个硬限制：群里 @用户 只支持 markdown 消息。**
+必须 `msg_type=2` + `<qqbot-at-user id="member_openid" />`（旧格式 `<@userid>` 即将弃用）。
+用 `msg_type=0` 发这个标签，客户端只会当纯文本显示。所以 `at_reply_mention` 打开时，
+正文会先过一遍 markdown 清洗（井号、星号、下划线、反引号、方括号、竖线降级成空格），
+否则在 240px 的群聊里排版会错乱。
+
+**必须是异步的。** `on_ws_event` 跑在 WebSocket 读循环里，在里面发 HTTP 会卡住收包 →
+心跳超时 → 掉线。所以命中 @ 只**入队**，由两个后台线程发送；且只在 `ingest()` 返回新消息时
+入队——官方同一 `msg_id` 可能重复推送，双推不会回两遍。
+
+| 配置键 | 默认 | 说明 |
+|---|---|---|
+| `at_reply` | `true` | 总开关 |
+| `at_reply_text` | `"在"` | 回复正文 |
+| `at_reply_mention` | `true` | 回复里 @ 回提问者（需 markdown） |
+| `at_reply_cooldown` | `3` | 同一会话最短间隔秒，防连点刷屏 |
+
+> 群里其他机器人（`author.bot=true`）的消息**照常入库显示，不过滤**，只打标记。
+
 ### WebSocket 自己实现
 
 官方网关只收发 JSON 文本帧，项目坚持零第三方依赖，所以 `src/botws.py` 用标准库实现了

@@ -69,6 +69,14 @@ DEFAULTS: dict = {
     # 官方没有历史消息接口，归档是唯一能事后复盘的东西；关掉不影响收发。
     "event_archive": True,
     "event_archive_days": 7,
+    # ---- 群内 @ 自动回复（「激活」）----
+    # 实测（2026-12-11，真群）：群开了「接收全部消息」后，@ 机器人的消息走
+    # GROUP_MESSAGE_CREATE，唯一可靠判据是 mentions[].is_you（@ 别的 bot 时为 False）。
+    # 回复用入站 msg_id 走被动通道；回复里 @ 提问者需 markdown 消息（msg_type=2）。
+    "at_reply": True,             # 总开关：群里 @ 到机器人就自动回一句
+    "at_reply_text": "在",        # 回复正文（会先清洗 markdown 特殊字符）
+    "at_reply_mention": True,     # 回复里 @ 回提问者（需 markdown，可能触发平台审核更严）
+    "at_reply_cooldown": 3,       # 同一会话最短间隔秒，防连点刷屏
     # 数据目录：默认 <项目>/data。自检用它把 emoji/图片缓存指到临时目录。
     "data_dir": "",
 }
@@ -80,10 +88,10 @@ _INT_KEYS = ("port", "intents", "api_timeout", "hard_timeout", "page_size",
              "emoji_px", "emoji_per_msg", "emoji_per_page",
              "image_max_width", "image_quality", "image_max_bytes",
              "image_workers", "images_per_page", "sticker_px",
-             "event_archive_days")
+             "event_archive_days", "at_reply_cooldown")
 
 _STR_KEYS = ("access_code", "appid", "secret", "api_base", "api_base_fallback",
-             "token_url", "data_dir", "title", "host")
+             "token_url", "data_dir", "title", "host", "at_reply_text")
 
 
 def load(path: str | Path | None = None) -> dict:
@@ -105,7 +113,8 @@ def load(path: str | Path | None = None) -> dict:
     for key in _STR_KEYS:
         cfg[key] = str(cfg.get(key) or "").strip()
     # JSON 的 true/false 不能被 int() 吃掉，单独兜布尔项
-    for key in ("sandbox", "ws_enabled", "pin_c2c", "event_archive"):
+    for key in ("sandbox", "ws_enabled", "pin_c2c", "event_archive",
+                "at_reply", "at_reply_mention"):
         val = cfg.get(key)
         cfg[key] = (str(val).lower() in ("1", "true", "yes", "on")
                     if isinstance(val, str) else bool(val))

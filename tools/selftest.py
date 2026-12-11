@@ -400,6 +400,117 @@ def main() -> int:
     check("超过保留期的归档被清理", not old.exists())
     check("当天的归档不会被误删", arch.exists())
 
+    # ============================================================ D2 群内 @
+    print("\n[D2] 群内 @ 判定与自动回复")
+    # 判据只能用 mentions.is_you（2026-12-11 真群实测：全量模式下 @ 机器人也走
+    # GROUP_MESSAGE_CREATE，content 里的 <@openid> 会被 QQ 改写成 [@名字]，正则必漏）
+    BOT_ID = "BOT_OPENID_SELF_0001"        # 假值：真实 openid 绝不入库/入文档
+    OTHER_BOT = "BOT_OPENID_OTHER_0002"
+    at_room = mock_bot.event(
+        "ATG1", "<@%s> 你好" % BOT_ID, group="G_AT", user="U_AT", nickname="阿肯",
+        mentions=[mock_bot.mention(BOT_ID, "Kenny_bot", is_you=True, bot=True)])
+    m = events.parse_event("GROUP_MESSAGE_CREATE", at_room)
+    check("@ 机器人 → at_me=1", m and m.get("at_me") == 1,
+          str(m and m.get("at_me")))
+    check("@ 时 content 里的标记被剥离", m and "<@" not in m["text"],
+          m and m["text"])
+    check("at_list 带 is_you 与 scope",
+          bool(m) and m["at_list"][0]["is_you"] is True
+          and m["at_list"][0]["scope"] == "single")
+
+    other = mock_bot.event(
+        "ATG2", "<@%s> 1" % OTHER_BOT, group="G_AT", user="U_AT",
+        mentions=[mock_bot.mention(OTHER_BOT, "凯伊", is_you=False, bot=True)])
+    m2 = events.parse_event("GROUP_MESSAGE_CREATE", other)
+    check("@ 其他机器人 → at_me=0（不误触发）", m2 and m2.get("at_me") == 0)
+
+    m3 = events.parse_event("GROUP_MESSAGE_CREATE",
+                            mock_bot.event("ATG3", "随便说句话",
+                                           group="G_AT", user="U_AT"))
+    check("普通群消息 → at_me=0", m3 and m3.get("at_me") == 0)
+
+    # 未开全量模式的群才推 GROUP_AT，此时 content 已剥离 @，只能靠事件名
+    m4 = events.parse_event("GROUP_AT_MESSAGE_CREATE",
+                            mock_bot.event("ATG4", "hi", group="G_AT", user="U_AT"))
+    check("GROUP_AT 事件 → at_me=1（兼容分支）", m4 and m4.get("at_me") == 1)
+
+    m5 = events.parse_event("C2C_MESSAGE_CREATE",
+                            mock_bot.event("ATG5", "私聊", user="U_C"))
+    check("私聊不判 at", m5 and m5.get("at_me") == 0)
+
+    m6 = events.parse_event("GROUP_MESSAGE_CREATE",
+                            mock_bot.event("ATG6", "我是另一个bot", group="G_AT",
+                                           user="U_K", nickname="凯伊", bot=True))
+    check("author.bot=True 被标记且不过滤",
+          bool(m6) and m6.get("bot_sender") == 1 and m6["sender_name"] == "凯伊",
+          str(m6 and (m6.get("bot_sender"), m6.get("sender_name"))))
+
+    # ---- 发送层：带 at 必须走 markdown（msg_type=2），否则 @ 标签只是纯文本
+    state.sent.clear()
+    api.send_text("group", "G_AT", "在", msg_id="MID1", msg_seq=1,
+                  at_openid=BOT_ID)
+    got = state.sent[-1]["params"] if state.sent else {}
+    check("带 at → msg_type=2", got.get("msg_type") == 2, str(got)[:90])
+    check("带 at → content 用 qqbot-at-user 标签",
+          ('<qqbot-at-user id="%s" />' % BOT_ID) in str(got.get("content")),
+          str(got)[:90])
+
+    state.sent.clear()
+    api.send_text("group", "G_AT", "普通", msg_id="MID2", msg_seq=1)
+    got2 = state.sent[-1]["params"] if state.sent else {}
+    check("不带 at → 仍是 msg_type=0（无回归）", got2.get("msg_type") == 0,
+          str(got2)[:60])
+
+    # ---- 触发层：入队 + 双推去重 + 总开关
+    def _drain() -> None:
+        while not app._AT_Q.empty():
+            app._AT_Q.get_nowait()
+            app._AT_Q.task_done()
+
+    cfg["at_reply"] = True
+    _drain()
+    app.on_ws_event("GROUP_MESSAGE_CREATE", at_room)
+    check("@ 命中 → 入队", app._AT_Q.qsize() == 1, "队列 %d" % app._AT_Q.qsize())
+    app.on_ws_event("GROUP_MESSAGE_CREATE", at_room)      # 同 msg_id 重复推送
+    check("同一 msg_id 双推 → 不重复入队", app._AT_Q.qsize() == 1,
+          "队列 %d" % app._AT_Q.qsize())
+    _drain()
+    cfg["at_reply"] = False
+    app.on_ws_event("GROUP_MESSAGE_CREATE", mock_bot.event(
+        "ATG7", "<@%s> x" % BOT_ID, group="G_AT", user="U_AT",
+        mentions=[mock_bot.mention(BOT_ID, "b", is_you=True, bot=True)]))
+    check("at_reply=false → 不入队", app._AT_Q.qsize() == 0)
+    cfg["at_reply"] = True
+
+    # ---- 回复层：markdown 清洗 + 冷却
+    check("markdown 特殊字符被清洗",
+          app._md_safe("#标题 *粗* `code` [x](y)") == "标题 粗 code x y",
+          repr(app._md_safe("#标题 *粗* `code` [x](y)")))
+    cfg["at_reply_cooldown"] = 3
+    app._AT_LAST.clear()
+    state.sent.clear()
+    app.at_reply({"conv": "g:G_AT", "sender_id": "U_AT", "sender_name": "阿肯"})
+    n_first = len(state.sent)
+    # 用哪条入站 msg_id 不重要（这里 last_inbound 已被后面 ATG7 顶替），
+    # 要断言的是「确实走了被动通道」而不是退化成主动消息。
+    check("被 @ 后确实发出（走被动通道）",
+          n_first >= 1 and bool(state.sent[-1]["params"].get("msg_id")),
+          "发送 %d 次，msg_id=%s" % (
+              n_first,
+              (state.sent[-1]["params"].get("msg_id") if state.sent else "")))
+    app.at_reply({"conv": "g:G_AT", "sender_id": "U_AT", "sender_name": "阿肯"})
+    check("冷却期内第二次不再发送", len(state.sent) == n_first,
+          "%d → %d" % (n_first, len(state.sent)))
+    last = state.sent[-1]["params"] if state.sent else {}
+    check("回复正文是配置的文本", "在" in str(last.get("content")),
+          str(last.get("content"))[:60])
+    check("回复里 @ 回提问者",
+          ('<qqbot-at-user id="U_AT" />' in str(last.get("content"))
+           and last.get("msg_type") == 2),
+          str(last)[:90])
+    cfg["at_reply_cooldown"] = 0
+    app._AT_LAST.clear()
+
     # ============================================================ F 页面
     print("\n[F] 页面与发送")
     s, h, b = request("GET", BASE + "/healthz")

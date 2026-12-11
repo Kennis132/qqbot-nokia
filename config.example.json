@@ -34,5 +34,9 @@
   "sticker_px": 128,
   "event_archive": true,
   "event_archive_days": 7,
+  "at_reply": true,
+  "at_reply_text": "在",
+  "at_reply_mention": true,
+  "at_reply_cooldown": 3,
   "data_dir": ""
 }

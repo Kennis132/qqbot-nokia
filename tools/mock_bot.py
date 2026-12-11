@@ -316,20 +316,38 @@ def serve_in_thread(srv) -> threading.Thread:
 
 # ---------------------------------------------------------------- 事件构造
 
+def mention(openid: str, name: str = "", *, is_you: bool = False,
+            bot: bool = False, scope: str = "single") -> dict:
+    """构造 mentions 数组里的一项（结构照 2026-12-11 的真实事件抄）。"""
+    return {"id": openid, "member_openid": openid, "username": name,
+            "member_nickname": name, "is_you": bool(is_you),
+            "bot": bool(bot), "scope": scope}
+
+
 def event(msg_id: str, content: str, *, group: str = "", user: str = "",
-          nickname: str = "", ts: str = "", attachments=None) -> dict:
-    """构造一条官方的消息事件体。"""
+          nickname: str = "", ts: str = "", attachments=None,
+          mentions=None, bot: bool = False) -> dict:
+    """构造一条官方的消息事件体。
+
+    `mentions` 原样塞进去，用于验证 @ 判据；`bot=True` 模拟群里别的机器人。
+    实测（2026-12-11，真群）：@ 机器人时该项 `is_you=True`，@ 别的 bot 时
+    `is_you=False` —— 这是唯一可靠判据，content 里的 `<@openid>` 反而不可靠。
+    """
     d = {
         "id": str(msg_id),
         "content": content,
         "timestamp": ts or time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
         "author": {},
         "attachments": attachments or [],
+        "mentions": list(mentions or []),
     }
     if group:
         d["group_openid"] = group
         d["author"] = {"member_openid": user or "MEMBER_OPENID_0001",
-                       "nickname": nickname or ""}
+                       "nickname": nickname or "", "username": nickname or "",
+                       "member_nickname": nickname or "", "bot": bool(bot),
+                       "member_role": "member"}
     else:
-        d["author"] = {"user_openid": user or "USER_OPENID_0001"}
+        d["author"] = {"user_openid": user or "USER_OPENID_0001",
+                       "bot": bool(bot)}
     return d
