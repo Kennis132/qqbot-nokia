@@ -416,6 +416,16 @@ class Store:
         except ValueError:
             return mid, 0
 
+    def clear_last_inbound(self, conv: str) -> None:
+        """丢掉已过期的入站 msg_id。
+
+        被动回复窗口过了以后这个 msg_id 永远发不出去；留着只会让每次发送
+        都先撞一次 40034005 再降级——多一次无谓请求、多一条错误日志。
+        """
+        if not conv:
+            return
+        self.meta_del("inbound:" + str(conv))
+
     def next_seq(self, conv: str, msg_id: str) -> int:
         """同一 msg_id 的多次回复必须用不同 msg_seq，否则平台返回 40054005。"""
         key = "seq:%s:%s" % (conv, msg_id)
@@ -479,6 +489,11 @@ class Store:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, str(value)),
             )
+            self._db.commit()
+
+    def meta_del(self, key: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM meta WHERE key=?", (key,))
             self._db.commit()
 
     # ------------------------------------------------------------ bots

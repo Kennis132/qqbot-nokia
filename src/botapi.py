@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 
 import config
 
@@ -34,13 +36,28 @@ _ERR_ECODE = {
 _ERR_TEXT = {
     100016: "AppID 或 Secret 不对",
     100017: "机器人不存在或被下架",
+    # 被动回复窗口的三个码（官方错误码表 2026-11-27 版）。2026-11-29 实测：
+    # 平台回的是 40034005「回复消息msg_id已过期」，而旧代码只按「时间窗」
+    # 三个字判断，导致它既不算窗口错、也不算 msg_seq 去重，
+    # 主动/唤醒两级降级被跳过，最终「msg_id 一过期就彻底发不出去」。
+    304103: "被动回复的 msg_id 已过期，需要对方再发一条",
     40034001: "消息内容为空",
     40034002: "消息内容太长",
     40034003: "消息类型不对",
+    40034005: "被动回复的 msg_id 已过期，需要对方再发一条",
+    40034024: "msg_id 无效或越权",
+    40034026: "event_id 已过期",
+    40034027: "该事件不支持回复消息",
     40034100: "超出回复时间窗，需要对方再发一条",
-    40034105: "今日主动消息额度已用完",
+    40034105: "主动消息发送失败，无权限",
+    40034128: "被动回复时间或次数超限，需要对方再发一条",
+    40054002: "机器人被禁言",
+    40054003: "机器人不是群成员",
     40054005: "重复发送（msg_seq 冲突）",
+    40054007: "消息长度超限",
+    40054010: "不允许发送 URL",
     40054013: "超出回复时间窗，需要对方再发一条",
+    40054016: "机器人已下线",
     11244: "机器人不在该会话中",
 }
 
@@ -98,8 +115,67 @@ class BotAPI:
         self._gw_at = 0.0
         self._gw_ttl = 600.0
         self.last_error = ""
+        # 最近一次失败的原始错误码 / err_code / message。
+        # 中文文案会被截断和改写（40034005 的文案里就没有"时间窗"），
+        # 排查与降级判定都只能靠原始码，所以必须留下来。
+        self.last_code = 0
+        self.last_ecode = 0
+        self.last_message = ""
+        # 最近一次发送成功时，平台在响应里回的 timestamp（RFC3339 东八区）。
+        # 自己发的消息必须用它当 ts：收到的消息用的是平台时钟，
+        # 若自己发的用本机时钟，两个时钟有偏差时排序就会错乱。
+        self.last_sent_ts = 0
 
     # ------------------------------------------------------------ 底层
+
+    def _remember_err(self, code, err_code, message: str) -> None:
+        """记下最近一次失败的原始错误信息，供上层做精确降级判定。"""
+        try:
+            self.last_code = int(code)
+        except (TypeError, ValueError):
+            self.last_code = 0
+        try:
+            self.last_ecode = int(err_code)
+        except (TypeError, ValueError):
+            self.last_ecode = 0
+        self.last_message = str(message or "")
+
+    def last_error_kind(self) -> str:
+        """把最近一次失败归类：`passive_expired` / `dup_seq` / `rate` / `""`。
+
+        按**错误码**判定，不按中文文案——文案会被截断、会被平台改写。
+        """
+        if self.last_ecode == 40023001:
+            return "rate"
+        expired = {304103, 40034005, 40034026, 40034128}
+        if self.last_code in expired or self.last_ecode in expired:
+            return "passive_expired"
+        if self.last_code == 40054005 or self.last_ecode == 40054005:
+            return "dup_seq"
+        return ""
+
+    @staticmethod
+    def parse_api_ts(raw) -> int:
+        """解析平台时间戳：RFC3339 东八区 / 毫秒数 / 秒数。失败返回 0。"""
+        if raw is None or raw == "":
+            return 0
+        if isinstance(raw, (int, float)):
+            v = int(raw)
+            return v // 1000 if v > 10 ** 11 else v
+        text = str(raw).strip()
+        if not text:
+            return 0
+        if text.isdigit():
+            v = int(text)
+            return v // 1000 if v > 10 ** 11 else v
+        cleaned = re.sub(r"\.\d+", "", text.replace("Z", "+00:00"))
+        for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S"):
+            try:
+                return int(datetime.strptime(cleaned, fmt).timestamp())
+            except ValueError:
+                continue
+        return 0
 
     def _request(self, method: str, url: str, body: dict | None = None,
                  auth: bool = True, timeout: float | None = None):
@@ -133,6 +209,7 @@ class BotAPI:
             code = obj.get("code")
             err = _err_text(code, obj.get("message") or "", obj.get("err_code"))
             self.last_error = err
+            self._remember_err(code, obj.get("err_code"), obj.get("message") or "")
             return False, None, err
         except urllib.error.URLError as exc:
             self.last_error = "连不上平台：%s" % (getattr(exc, "reason", exc) or "超时")
@@ -152,6 +229,8 @@ class BotAPI:
             err = _err_text(obj.get("code"), obj.get("message") or "",
                             obj.get("err_code"))
             self.last_error = err
+            self._remember_err(obj.get("code"), obj.get("err_code"),
+                               obj.get("message") or "")
             return False, None, err
         return True, obj if isinstance(obj, dict) else {}, ""
 
@@ -266,6 +345,7 @@ class BotAPI:
             "POST", self.api_base + self._path(kind, peer, "messages"), body)
         if not ok:
             return False, "", err
+        self.last_sent_ts = self.parse_api_ts((obj or {}).get("timestamp"))
         return True, str((obj or {}).get("id") or ""), ""
 
     def upload_media(self, kind: str, peer: str, data: bytes,
@@ -309,6 +389,7 @@ class BotAPI:
             "POST", self.api_base + self._path(kind, peer, "messages"), body)
         if not ok:
             return False, "", err
+        self.last_sent_ts = self.parse_api_ts((obj or {}).get("timestamp"))
         return True, str((obj or {}).get("id") or ""), ""
 
     # ------------------------------------------------------------ 自检

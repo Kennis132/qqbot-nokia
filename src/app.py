@@ -232,12 +232,25 @@ def conv_label(kind: str, peer: str, name: str = "") -> str:
 
 
 def _window_err(err: str) -> bool:
-    """平台是不是因为「超出被动回复窗口」拒绝的。
+    """平台是不是因为「被动回复窗口过期/超时」拒绝的。
 
-    平台对这种情况的 code 有多个（40034100 / 40054013 …）且文案会变，
-    但中文 message 里一定带「时间窗」。用文案判比硬编码 code 稳。
+    2026-11-29 修：原实现只认「时间窗」三个字，而平台实际回的是
+    **40034005「回复消息msg_id已过期」**（官方错误码表另有 304103 / 40034128），
+    文案里根本没有"时间窗"。于是这个错误既不算窗口错、也不算 msg_seq 去重，
+    _deliver() 在第 345 行「非窗口且非去重 → 直接 return」处退出，
+    **② 唤醒、③ 主动消息两级降级永远执行不到**，
+    表现为「msg_id 一过期就彻底发不出去，消息永久丢失」。
+
+    判定改两层：① 平台原始错误码（最可靠）② 文案关键词兜底。
     """
-    return "时间窗" in (err or "")
+    try:
+        kind = API.last_error_kind() if API is not None else ""
+    except Exception:                                        # noqa: BLE001
+        kind = ""
+    if kind == "passive_expired":
+        return True
+    e = err or ""
+    return ("时间窗" in e or "过期" in e or "超时" in e or "超限" in e)
 
 
 def _dup_err(err: str) -> bool:
@@ -262,6 +275,23 @@ def _wake_quota_err(err: str) -> bool:
 
 # 唤醒通道退避到此时间点（进程内）。换进程会重试一次，代价只是一个失败请求。
 _WAKE_COOL_UNTIL = 0.0
+
+
+def sent_ts(fallback: int = 0) -> int:
+    """自己发出的消息该用的时间戳。
+
+    必须优先取**平台在发送响应里回的 timestamp**：收到的消息用的是平台时钟，
+    自己发的若用本机时钟，两台时钟哪怕差几秒，`ORDER BY ts` 就会把回复
+    排到用户下一条消息之后（2026-11-29 实测：1677 条里 11 处倒挂，
+    全是「本机时钟发的回复」紧跟着「平台时钟的入站消息」）。
+    rowid 兜底只能解决同秒并列，解决不了时间戳本身就错位的情况。
+    拿不到平台时间时才退回本地时刻。
+    """
+    try:
+        ts = int(API.last_sent_ts or 0) if API is not None else 0
+    except Exception:                                        # noqa: BLE001
+        ts = 0
+    return ts or int(fallback or time.time())
 
 
 def reply_window(k: str) -> tuple[int, int]:
@@ -344,6 +374,10 @@ def deliver(k: str, text: str, data: bytes | None = None,
         # 非窗口类错误（内容违规等）再降级只会重复发，直接报错
         if not _window_err(err0) and not _dup_err(err0):
             return False, err0
+        # 窗口过期 → 这个 msg_id 之后也永远发不出去，顺手清掉：
+        # 否则每次发消息都要先拿一个必然失败的 id 去撞一次墙。
+        if _window_err(err0):
+            ST.clear_last_inbound(k)
 
     # ② 唤醒：仅私聊。不过它有区间配额，用完就退避，别每次白试
     global _WAKE_COOL_UNTIL
@@ -677,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
             "msg_id": "local-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3)),
             "conv": k, "kind": kind, "peer": peer,
             "sender_id": "bot", "sender_name": "我", "is_self": 1,
-            "text": "[图片]", "media": key, "ts": t0,
+            "text": "[图片]", "media": key, "ts": sent_ts(t0),
         }, unread_delta=0)
         return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))
 
@@ -882,7 +916,7 @@ class Handler(BaseHTTPRequestHandler):
             "conv": k, "kind": kind, "peer": peer,
             "sender_id": "bot", "sender_name": "我", "is_self": 1,
             # 页面要能看出「这条是 @ 了谁才发出去的」，否则回来一堆回复莫名其妙
-            "text": compat.hard_wrap(shown), "ts": t0,
+            "text": compat.hard_wrap(shown), "ts": sent_ts(t0),
         }, unread_delta=0)
         ST.clear_draft(k)
         return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))

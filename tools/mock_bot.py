@@ -132,6 +132,12 @@ class MockHandler(BaseHTTPRequestHandler):
             })
             if st.mode.get("send_fail"):
                 return self._out(200, _err(40054013, "超出回复时间窗"))
+            # 复刻真实平台（2026-11-29 实测）：msg_id 过期时回的是
+            # **40034005「回复消息msg_id已过期」**，文案里没有"时间窗"。
+            # 旧代码只认"时间窗"，于是把它当成不可降级的错误直接返回，
+            # 唤醒/主动两级降级永远走不到。这个模式用来钉死那条回归。
+            if st.mode.get("passive_expired") and params.get("msg_id"):
+                return self._out(200, _err(40034005, "回复消息msg_id已过期"))
             # 只让「弱通道」（被动/唤醒）失败，用于验证能否降级到主动
             if st.mode.get("fail_weak") and (
                     params.get("msg_id") or params.get("is_wakeup")):
@@ -157,8 +163,13 @@ class MockHandler(BaseHTTPRequestHandler):
                     and not params.get("msg_id"):
                 return self._out(200, _err(40034100, "主动消息失败, 无权限"))
             st.sent.append({"path": path, "params": params})
-            return self._out(200, _ok(id=st.new_msg_id(),
-                                      timestamp=int(time.time())))
+            # 响应体格式照抄真实平台：timestamp 是 RFC3339 东八区字符串
+            # （官方「发送群聊消息」响应示例）。app 用它当自己消息的 ts，
+            # 这样自发的和入站的时间戳同源，排序才不会因时钟偏差错乱。
+            force = st.mode.get("sent_ts")
+            ts_str = (time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(int(force)))
+                      if force else time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+            return self._out(200, _ok(id=st.new_msg_id(), timestamp=ts_str))
         return self._out(200, _err(1404, "unknown action"))
 
 
