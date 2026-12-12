@@ -757,6 +757,39 @@ def main() -> int:
           h.get("Location", "")[:60])
     state.mode.clear()
 
+    # ①-2 回归（2026-11-29）：真实平台过期码是 40034005，文案里没有"时间窗"。
+    # 旧代码只按"时间窗"判定 → 被当成不可降级错误直接 return，
+    # 唤醒/主动两级永远走不到，表现为「msg_id 一过期就彻底发不出去」。
+    st.set_last_inbound("u:U9", "EXPIRED1", old)
+    state.mode["passive_expired"] = True
+    del state.attempts[:]
+    before_sent = len(state.sent)
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:U9", text="过期降级"))
+    chans = [a["channel"] for a in state.attempts]
+    check("40034005 过期也能降级（不再卡死在被动）",
+          chans[:1] == ["被动"] and len(chans) >= 2,
+          "实际顺序 %s" % chans)
+    check("40034005 过期后消息仍能发出",
+          len(state.sent) == before_sent + 1 and "e=" not in h.get("Location", ""),
+          h.get("Location", "")[:70])
+    check("过期后清掉失效的入站 msg_id（免得每次白撞一次）",
+          st.get_last_inbound("u:U9")[0] == "",
+          "还留着 %r" % (st.get_last_inbound("u:U9")[0],))
+    state.mode.clear()
+
+    # ①-3 回归（2026-11-29）：自发消息的 ts 必须用平台响应里的 timestamp。
+    # 实测 1677 条里有 11 处「入库更晚但时间戳更早」，全是本机时钟发的回复
+    # 紧跟着平台时钟的入站消息；rowid 兜底救不了（ts 本身就不相等）。
+    fixed_ts = int(time.time()) - 100000
+    st.set_last_inbound("u:TSX", "", 0)
+    state.mode["sent_ts"] = fixed_ts
+    s, h, b = request("POST", BASE + "/send" + Q, form(k="u:TSX", text="时间戳来源"))
+    got = [m for m in st.messages("u:TSX", 5) if m["is_self"]]
+    check("自发消息用平台 timestamp 而不是本机时钟",
+          bool(got) and int(got[-1]["ts"]) == fixed_ts,
+          "期望 %d，实际 %s" % (fixed_ts, got[-1]["ts"] if got else "无"))
+    state.mode.clear()
+
     # ② 私聊无入站 → 直接走唤醒（is_wakeup=True），这是「随时能回」的关键
     st.set_last_inbound("u:FRESH", "", 0)
     before = len(state.sent)
