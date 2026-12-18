@@ -103,16 +103,28 @@ def ingest(msg: dict) -> bool:
     if not (ST and msg):
         return False
     conv = str(msg.get("conv") or "")
-    images = msg.get("images") or []
-    if images:
-        first = images[0] if isinstance(images[0], dict) else {}
-        url = str(first.get("url") or "")
-        if url:
-            key = media_mod.key_for(url)
-            msg["media"] = key
-            ST.media_register(key, url, str(first.get("kind") or "image"))
-            if MEDIA is not None:
-                MEDIA.ensure_async(key, url)
+    media_items = msg.get("media_items") or msg.get("images") or []
+    keys: list[str] = []
+    for it in media_items[:8]:
+        if not isinstance(it, dict):
+            continue
+        # 视频若有封面字段就优先用封面（thumb）；否则下载 mp4 由 ffmpeg 抽首帧
+        thumb = str(it.get("thumb") or "").strip()
+        url = thumb or str(it.get("url") or "")
+        kind = "image" if thumb else str(it.get("kind") or "image")
+        if not url:
+            continue
+        key = media_mod.key_for(url)
+        if key in keys:
+            continue
+        keys.append(key)
+        ST.media_register(key, url, kind)
+        if MEDIA is not None:
+            MEDIA.ensure_async(key, url, kind=kind)
+    if keys:
+        # 合并转发的聊天记录一条消息里可能有多张图/多个视频（实测一条含 2 张图）。
+        # 单列 media 存逗号分隔的 key 列表，单图时与旧格式完全一致。
+        msg["media"] = ",".join(keys)
     stored = ST.put_message(msg, unread_delta=0 if msg.get("is_self") else 1)
     if stored and not msg.get("is_self"):
         # 被动回复只能基于「最近一条入站消息」，必须持久化（重启后窗口仍有效）
@@ -190,8 +202,10 @@ def on_ws_event(name: str, data: dict) -> None:
     """WebSocket 事件回调。必须快：只写库/写盘，不做网络请求。"""
     _archive_event(name, data)
     try:
-        msg = events.parse_event(name, data,
-                                 text_limit=int(CFG.get("message_limit") or 500))
+        msg = events.parse_event(
+            name, data,
+            text_limit=int(CFG.get("message_limit") or 500),
+            forward_limit=int(CFG.get("forward_limit") or 0))
         if msg:
             stored = ingest(msg)
             # 事件名必须一并记下来：`GROUP_AT_MESSAGE_CREATE` 与
@@ -637,7 +651,8 @@ class Handler(BaseHTTPRequestHandler):
             info = ST.media_get(key)
             if not info or not info.get("url"):
                 return self._notice("这张图没存下来，可能已被清理。", back=url_back())
-            ok, err, w, h = MEDIA.ensure(key, str(info.get("url") or ""))
+            ok, err, w, h = MEDIA.ensure(key, str(info.get("url") or ""),
+                                         kind=str(info.get("kind") or "image"))
             if not ok:
                 return self._notice("图片加载失败。", err, back=url_back())
             # 无论有没有拿到尺寸都要标记：文件已落盘，state 留着 new 会让
@@ -785,19 +800,25 @@ class Handler(BaseHTTPRequestHandler):
         pic_limit = int(CFG.get("images_per_page") or 6)
         seen_pics = 0
         for m in msgs:
-            key = str(m.get("media") or "")
-            if not key:
+            keys = [x for x in str(m.get("media") or "").split(",") if x]
+            if not keys:
                 continue
-            seen_pics += 1
-            if seen_pics > pic_limit:
-                m["pic_ok"] = 0
-                continue
-            have = bool(MEDIA and MEDIA.have(key))
-            m["pic_ok"] = 1 if have else 0
-            if have:
-                w, h = MEDIA.size(key)
-                if w and h:
-                    m["pic_w"], m["pic_h"] = w, h
+            pics: list[dict] = []
+            for key in keys:
+                seen_pics += 1
+                info = ST.media_get(key) if ST else None
+                pic = {"key": key,
+                       "kind": str((info or {}).get("kind") or "image"),
+                       "ok": 0}
+                if seen_pics <= pic_limit:
+                    have = bool(MEDIA and MEDIA.have(key))
+                    pic["ok"] = 1 if have else 0
+                    if have:
+                        w, h = MEDIA.size(key)
+                        if w and h:
+                            pic["w"], pic["h"] = w, h
+                pics.append(pic)
+            m["pics"] = pics
         left, win_total = reply_window(k)
         kind_now, _ = conv_parts(k)
         if left > 0:
@@ -851,7 +872,8 @@ class Handler(BaseHTTPRequestHandler):
     def _status(self) -> None:
         ping = API.ping()
         body = render.status_body(CFG, ping, ST.stats(),
-                                  ws=WS.status() if WS else None)
+                                  ws=WS.status() if WS else None,
+                                  media=MEDIA.stats() if MEDIA else None)
         self._html(200, "status", "状态", body)
 
     # ------------------------------------------------------------ POST
@@ -976,6 +998,10 @@ def main() -> int:
         _names = "、".join(b.get("name") or b.get("openid", "")[-4:]
                            for b in st.bots()[:8]) or "（空，等 @ 一次自动学）"
         sys.stderr.write("群内 @ 目标机器人：开，名册 %s\n" % _names)
+    if MEDIA is not None:
+        sys.stderr.write("视频首帧：%s\n" % (
+            ("可用（%s）" % Path(MEDIA.ffmpeg).name)
+            if getattr(MEDIA, "ffmpeg", "") else "未找到 ffmpeg（视频只显示 [视频] 占位）"))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

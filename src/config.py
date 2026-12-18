@@ -39,6 +39,9 @@ DEFAULTS: dict = {
     "page_size": 12,             # 会话页每页消息数
     "list_size": 10,             # 首页每页会话数
     "message_limit": 500,        # 单条消息最大字符数
+    # 合并转发「聊天记录」常带整段模板文本（=== 消息 N === / [消息内容]…），
+    # 500 字会把后半段直接截掉；单独放宽，普通消息仍受 message_limit 约束。
+    "forward_limit": 1200,
     "max_page_bytes": 15 * 1024,
     # ---- 被动回复窗口（秒）----
     # 只用于界面提示，**从不用来拦截发送**。实测（2026-11-28）：
@@ -65,6 +68,12 @@ DEFAULTS: dict = {
     "image_workers": 2,
     "images_per_page": 6,
     "sticker_px": 128,
+    # ---- 视频：官方附件只有 video/mp4（无封面字段），服务端用 ffmpeg 抽第一帧 ----
+    # 若附件里另有 cover/thumb/preview 字段则优先用封面（见 events.classify_attachments）。
+    # ffmpeg_path 留空时自动探测：PATH → FFMPEG_PATH → imageio-ffmpeg 自带二进制。
+    "video_max_bytes": 16 * 1024 * 1024,
+    "video_timeout": 20,
+    "ffmpeg_path": "",
     # ---- 事件归档：把收到的原始事件按天追加到 data/events-YYYYMMDD.jsonl ----
     # 官方没有历史消息接口，归档是唯一能事后复盘的东西；关掉不影响收发。
     "event_archive": True,
@@ -86,16 +95,18 @@ DEFAULTS: dict = {
 }
 
 _INT_KEYS = ("port", "intents", "api_timeout", "hard_timeout", "page_size",
-             "list_size", "message_limit", "max_page_bytes",
+             "list_size", "message_limit", "forward_limit", "max_page_bytes",
              "reply_window_group", "reply_window_c2c", "wakeup_cooldown_sec",
              "auto_refresh_sec", "auto_refresh_list_sec",
              "emoji_px", "emoji_per_msg", "emoji_per_page",
              "image_max_width", "image_quality", "image_max_bytes",
              "image_workers", "images_per_page", "sticker_px",
+             "video_max_bytes", "video_timeout",
              "event_archive_days", "at_reply_cooldown")
 
 _STR_KEYS = ("access_code", "appid", "secret", "api_base", "api_base_fallback",
-             "token_url", "data_dir", "title", "host", "at_reply_text")
+             "token_url", "data_dir", "title", "host", "at_reply_text",
+             "ffmpeg_path")
 
 
 def load(path: str | Path | None = None) -> dict:

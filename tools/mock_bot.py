@@ -337,12 +337,14 @@ def mention(openid: str, name: str = "", *, is_you: bool = False,
 
 def event(msg_id: str, content: str, *, group: str = "", user: str = "",
           nickname: str = "", ts: str = "", attachments=None,
-          mentions=None, bot: bool = False) -> dict:
+          mentions=None, bot: bool = False, message_type: int = 0,
+          msg_elements=None) -> dict:
     """构造一条官方的消息事件体。
 
     `mentions` 原样塞进去，用于验证 @ 判据；`bot=True` 模拟群里别的机器人。
     实测（2026-12-11，真群）：@ 机器人时该项 `is_you=True`，@ 别的 bot 时
     `is_you=False` —— 这是唯一可靠判据，content 里的 `<@openid>` 反而不可靠。
+    `message_type=102/103` + `msg_elements` 用于聊天记录/引用消息。
     """
     d = {
         "id": str(msg_id),
@@ -351,7 +353,10 @@ def event(msg_id: str, content: str, *, group: str = "", user: str = "",
         "author": {},
         "attachments": attachments or [],
         "mentions": list(mentions or []),
+        "message_type": int(message_type or 0),
     }
+    if msg_elements is not None:
+        d["msg_elements"] = msg_elements
     if group:
         d["group_openid"] = group
         d["author"] = {"member_openid": user or "MEMBER_OPENID_0001",

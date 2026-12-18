@@ -79,6 +79,20 @@ def md_plain(text: str) -> str:
         " ".join(line.split()) for line in t.split("\n"))
 
 
+def _drop_pic_placeholder(text: str) -> str:
+    """删掉一个 `[图片]` 占位。整行只有占位时连行一起去掉，避免留空行。"""
+    lines = text.split("\n")
+    for i, ln in enumerate(lines):
+        if "[图片]" in ln:
+            rest = ln.replace("[图片]", "", 1)
+            if rest.strip():
+                lines[i] = rest
+            else:
+                del lines[i]
+            break
+    return "\n".join(lines)
+
+
 def text_html(text: str, budget: int = 999, used: list | None = None) -> str:
     """文本 → HTML：emoji 换成小图片，其余转义。
 
@@ -323,36 +337,57 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
     budget = int(cfg.get("emoji_per_page") or 32)
     per_msg = int(cfg.get("emoji_per_msg") or 8)
     used = [0]
-    pics = 0
+    shown = 0
     pic_limit = int(cfg.get("images_per_page") or 6)
     for m in msgs:
         who = "我" if m.get("is_self") else (m.get("sender_name") or "?")
         cls = "me" if m.get("is_self") else ""
         remaining = max(0, min(per_msg, budget - used[0]))
         raw_text = m.get("text") or ""
-        key = str(m.get("media") or "")
-        if key:
-            # 有图就别再显示 [图片] 文字占位，否则「图片」两字和图片本身重复
-            raw_text = raw_text.replace("[图片]", "", 1).strip()
+        pics = m.get("pics")
+        if not isinstance(pics, list):
+            pics = []
+        if not pics:
+            key = str(m.get("media") or "")
+            if key:
+                pics = [{"key": key,
+                         "kind": m.get("pic_kind") or "image",
+                         "ok": m.get("pic_ok"), "w": m.get("pic_w"),
+                         "h": m.get("pic_h")}]
+        # 每条消息里的图片占位与图片一一对应；有图就别再显示 [图片] 文字占位，
+        # 否则「图片」两字和图片本身重复。多图（合并转发）每张图消一个占位。
+        for p in pics:
+            if isinstance(p, dict) and str(p.get("kind") or "image") != "video":
+                raw_text = _drop_pic_placeholder(raw_text)
+        raw_text = raw_text.strip()
         body = text_html(md_plain(raw_text), budget=remaining, used=used)
         out.append('<div class="msg"><span class="who %s">%s</span> '
                    '<span class="tm">%s</span><br><div class="tx">%s</div></div>' % (
                        cls, esc(clip(who, 12)),
                        esc(fmt_time(m.get("ts"))), body))
-        if key:
-            pics += 1
-            if pics > pic_limit:
+        for p in pics:
+            if not isinstance(p, dict):
                 continue
-            pw = int(m.get("pic_w") or 0) or 200
-            ph = int(m.get("pic_h") or 0) or 150
-            href = url("/i", k=key)
-            if m.get("pic_ok"):
+            shown += 1
+            if shown > pic_limit:
+                continue
+            pkey = str(p.get("key") or "")
+            if not pkey:
+                continue
+            pw = int(p.get("w") or 0) or 200
+            ph = int(p.get("h") or 0) or 150
+            pkind = str(p.get("kind") or "image")
+            is_vid = pkind == "video"
+            href = url("/i", k=pkey)
+            if p.get("ok"):
                 out.append('<a href="%s"><img class="pic" src="%s" width="%d" '
-                           'height="%d" alt="图片" border="0"></a>' % (
-                               url_safe(href), url_safe(href), pw, ph))
+                           'height="%d" alt="%s" border="0"></a>' % (
+                               url_safe(href), url_safe(href), pw, ph,
+                               "视频首帧" if is_vid else "图片"))
             else:
                 out.append('<div class="dim">%s</div>' % a(
-                    href, "[图片·点开加载]", "nb"))
+                    href, "[视频首帧·点开加载]" if is_vid else "[图片·点开加载]",
+                    "nb"))
     out.append(_pager("/c", page_no, pages, k=k, **au_kw))
     # 输入区：value 回填草稿，这样点选的表情不会丢（零 JS 无法直接写进输入框）
     out.append('<form method="post" action="%s">' % url("/send"))
@@ -441,7 +476,8 @@ def peers_body(cfg: dict, which: str, items: list[dict],
 
 
 def status_body(cfg: dict, ping: dict, stats: dict,
-                ws: dict | None = None) -> str:
+                ws: dict | None = None,
+                media: dict | None = None) -> str:
     out = [_head(cfg.get("title") or "QQ 机器人", "状态"), _bar(cfg)]
     if ping.get("ok"):
         info = ping.get("info") or {}
@@ -481,6 +517,13 @@ def status_body(cfg: dict, ping: dict, stats: dict,
     ):
         out.append('<div class="row">%s: <span class="t">%s</span></div>' %
                    (esc(label), esc(str(val))))
+    if media is not None:
+        out.append('<div class="sec">媒体缓存</div>')
+        out.append('<div class="row">图片: <span class="t">%d 张 / %d KB</span></div>' % (
+            int(media.get("files") or 0), int(media.get("bytes") or 0) // 1024))
+        out.append('<div class="%s">视频首帧：%s</div>' % (
+            "ok" if media.get("ffmpeg") else "err",
+            "ffmpeg 可用" if media.get("ffmpeg") else "未找到 ffmpeg（只显示占位）"))
     if not cfg.get("access_code"):
         out.append('<p class="dim">穿透到公网前，请在 data/config.json 里设好 access_code。</p>')
     out.append('<div class="nav">%s</div>' % a(url("/s", r=_stamp()), "重新检测", "nb"))

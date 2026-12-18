@@ -33,6 +33,17 @@ _IMG_TYPES = ("image/",)
 # 图不在 attachments 里，只在这个语法中。不抓出来，手机端就只剩一坨文字。
 _MD_IMG = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^\s)]+)\s*\)")
 
+_IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+_VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp", ".flv")
+_VOICE_EXTS = (".silk", ".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac")
+
+# 合并转发「聊天记录」的模板文本（官方渲染，实测见 GitHub issue）：
+#   [附件1] 类型:图片 文件名:xxx.jpg 尺寸:1008x2232 大小:311.5KB URL:https://…
+# 240px 页面塞不下长 URL，抽成附件并原地留 [图片]/[视频]/[文件] 占位。
+_TPL_ATT_LINE = re.compile(r"^\s*\[附件\d+\]", re.I)
+_TPL_URL = re.compile(r"URL:\s*(https?://\S+)", re.I)
+_KIND_LABEL = {"image": "[图片]", "video": "[视频]", "voice": "[语音]", "file": "[文件]"}
+
 
 def parse_ts(raw) -> int:
     """官方时间戳是 ISO8601（2026-11-28T10:00:00+08:00），也可能给毫秒数。"""
@@ -70,8 +81,20 @@ def _short(openid: str, n: int = 6) -> str:
     return s[-n:] if len(s) > n else s
 
 
+def _cover_url(it: dict) -> str:
+    """视频附件若自带封面字段就优先用封面（官方文档没写，防将来/客户端加字段）。"""
+    for key in ("cover", "cover_url", "thumb", "thumb_url", "preview",
+                "pic", "pic_url"):
+        val = it.get(key)
+        if isinstance(val, dict):
+            val = val.get("url")
+        if isinstance(val, str) and val.strip().startswith(("http://", "https://")):
+            return val.strip()
+    return ""
+
+
 def classify_attachments(items) -> list[dict]:
-    """把 attachments 分成图片/语音/视频/文件。返回 [{url, kind}]。"""
+    """把 attachments 分成图片/语音/视频/文件。返回 [{url, kind, name?}]。"""
     out: list[dict] = []
     for it in (items or []) if isinstance(items, list) else []:
         if not isinstance(it, dict):
@@ -80,21 +103,130 @@ def classify_attachments(items) -> list[dict]:
         if not url.startswith(("http://", "https://")):
             continue
         ctype = str(it.get("content_type") or "").lower()
-        if ctype.startswith(_IMG_TYPES) or str(it.get("filename") or "").lower().endswith(
-                (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")):
+        name = str(it.get("filename") or "")
+        low = name.lower()
+        if ctype.startswith(_IMG_TYPES) or low.endswith(_IMG_EXTS):
             kind = "image"
-        elif "voice" in ctype or "audio" in ctype:
-            kind = "voice"
-        elif "video" in ctype:
+        elif "video" in ctype or low.endswith(_VIDEO_EXTS):
             kind = "video"
+        elif "voice" in ctype or "audio" in ctype or low.endswith(_VOICE_EXTS):
+            kind = "voice"
         else:
             kind = "file"
-        out.append({"url": url, "kind": kind, "name": str(it.get("filename") or "")})
+        rec = {"url": url, "kind": kind, "name": name}
+        if kind == "video":
+            cover = _cover_url(it)
+            if cover and cover != url:
+                rec["thumb"] = cover
+        out.append(rec)
     return out
 
 
 def _label_for(kind: str) -> str:
-    return {"voice": "[语音]", "video": "[视频]", "file": "[文件]"}.get(kind, "[图片]")
+    return _KIND_LABEL.get(kind, "[图片]")
+
+
+def _scan_template_attachments(text: str) -> tuple[str, list[dict]]:
+    """把聊天记录模板里的 `[附件N] … URL:…` 行抽成附件，长 URL 不留正文。"""
+    if "[附件" not in (text or ""):
+        return text, []
+    lines: list[str] = []
+    atts: list[dict] = []
+    for line in (text or "").splitlines():
+        if _TPL_ATT_LINE.match(line):
+            m = _TPL_URL.search(line)
+            if m:
+                url = m.group(1).rstrip(".,;)]}>，。；）).")
+                if url.startswith(("http://", "https://")):
+                    low = line.lower()
+                    if "图片" in line or "image" in low:
+                        kind = "image"
+                    elif "视频" in line or "video" in low:
+                        kind = "video"
+                    elif "语音" in line or "voice" in low or "audio" in low:
+                        kind = "voice"
+                    else:
+                        kind = "file"
+                    atts.append({"url": url, "kind": kind, "name": ""})
+                    indent = line[:len(line) - len(line.lstrip())]
+                    lines.append(indent + _KIND_LABEL.get(kind, "[文件]"))
+                    continue
+        lines.append(line.rstrip())
+    return "\n".join(lines), atts
+
+
+def _merge_atts(*groups) -> list[dict]:
+    """按 URL 去重并按首次出现顺序合并附件。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for group in groups:
+        for a in group or []:
+            if not isinstance(a, dict):
+                continue
+            url = str(a.get("url") or "")
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            out.append(a)
+    return out
+
+
+def _append_text(parts: list[str], text: str) -> None:
+    """追加文本片段，去掉包含关系（官方模板常父子重复下发同一段）。"""
+    s = (text or "").strip()
+    if not s:
+        return
+    for i, old in enumerate(parts):
+        if s in old:
+            return
+        if old in s:
+            parts[i] = s
+            return
+    parts.append(s)
+
+
+def _collect_elements(items, depth: int = 0) -> tuple[list[str], list[dict]]:
+    """递归解析 msg_elements（102 聊天记录 / 103 引用消息 / 嵌套转发）。
+
+    官方把合并转发渲染成模板文本放在 `content` 里（=== 消息 N === / [消息内容] /
+    [发送者] / --- 第N条 ---），并可能递归嵌套 `msg_elements`。模板文本原样保留，
+    只把内含的长附件 URL 抽出来走媒体管线。
+    """
+    texts: list[str] = []
+    atts: list[dict] = []
+    if not isinstance(items, list) or depth > 5:
+        return texts, atts
+    for el in items:
+        if not isinstance(el, dict):
+            continue
+        content, inline = _scan_template_attachments(
+            clean_content(str(el.get("content") or "")))
+        atts.extend(inline)
+        atts.extend(classify_attachments(el.get("attachments")))
+        _append_text(texts, content)
+        nested = el.get("msg_elements")
+        if isinstance(nested, list) and nested:
+            n_texts, n_atts = _collect_elements(nested, depth + 1)
+            for t in n_texts:
+                _append_text(texts, t)
+            atts.extend(n_atts)
+    return texts, atts
+
+
+def _join_texts(a: str, b: str) -> str:
+    a, b = (a or "").strip(), (b or "").strip()
+    if not a:
+        return b
+    if not b or b in a:
+        return a
+    if a in b:
+        return b
+    return a + "\n" + b
+
+
+def _tidy_template(text: str) -> str:
+    """压掉模板缩进与空行，240px 屏幕没余量。"""
+    return "\n".join(ln.strip() for ln in (text or "").splitlines() if ln.strip())
 
 
 def _display_name(author: dict) -> str:
@@ -139,10 +271,13 @@ def mentions_of(data: dict) -> list[dict]:
     return out
 
 
-def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
+def parse_event(name: str, data: dict, text_limit: int = 500,
+                forward_limit: int = 0) -> dict | None:
     """把 WS 事件规范化成 store.put_message 能吃的结构。
 
     只处理会产生消息的事件；入群/好友变更等返回 None（但调用方可能另外处理）。
+    102=聊天记录（合并转发）/ 103=引用消息 的内容在 msg_elements 里，必须递归取，
+    否则页面上就只剩一个空占位（实测模板文本见 _collect_elements）。
     """
     if not isinstance(data, dict):
         return None
@@ -156,6 +291,10 @@ def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
     author = data.get("author") if isinstance(data.get("author"), dict) else {}
     ts = parse_ts(data.get("timestamp"))
     at_list = mentions_of(data)
+    try:
+        mtype = int(data.get("message_type") or 0)
+    except (TypeError, ValueError):
+        mtype = 0
 
     if ev.startswith("GROUP"):
         gid = str(data.get("group_openid") or "").strip()
@@ -176,27 +315,66 @@ def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
         sender_name = nick or ("用户" + _short(uid, 4))
         conv_name = ""
 
-    text = clean_content(str(data.get("content") or ""))
+    raw_content = str(data.get("content") or "")
+    text = clean_content(raw_content)
+    text, base_inline = _scan_template_attachments(text)
+    if mtype == 102:
+        # 实测 2026-12-18：聊天记录（102）的模板**直接在 content 里**，不一定带
+        # msg_elements。模板行抽掉 URL 后残留空行，240px 屏幕会被撑出一堆空白。
+        text = _tidy_template(text)
     atts = classify_attachments(data.get("attachments"))
-    images = [a for a in atts if a["kind"] == "image"]
+    all_atts = _merge_atts(atts, base_inline)
     # markdown 图片（别的机器人常用）：抽成图片附件，正文里留 [图片] 占位
-    for url in _MD_IMG.findall(str(data.get("content") or "")):
-        if all(a.get("url") != url for a in images):
-            images.append({"url": url, "kind": "image"})
+    for url in _MD_IMG.findall(raw_content):
+        if all(a.get("url") != url for a in all_atts):
+            all_atts.append({"url": url, "kind": "image", "name": ""})
     text = _MD_IMG.sub(" ", text)
-    # 非图片附件在正文里留占位；图片交给渲染层出图
-    extra = [_label_for(a["kind"]) for a in atts if a["kind"] != "image"]
-    if images:
+
+    # 合并转发 / 引用消息：内容在 msg_elements（递归），可能含模板文本与附件
+    elem_texts, elem_atts = _collect_elements(data.get("msg_elements"))
+    all_atts = _merge_atts(all_atts, elem_atts)
+    elem_text = _tidy_template("\n".join(elem_texts))
+    if elem_text:
+        if mtype == 102:
+            text = _join_texts(text, elem_text)
+            if "聊天记录" not in text[:30]:
+                text = "[聊天记录]\n" + text
+        elif mtype == 103:
+            # 引用：先显示回复正文，再附被引用内容；没正文时直接显示引用
+            if text and elem_text not in text:
+                text = text + "\n[引用] " + elem_text
+            else:
+                text = _join_texts(text, elem_text)
+        else:
+            text = _join_texts(text, elem_text)
+
+    media_items = [a for a in all_atts if a["kind"] in ("image", "video")]
+    images = [a for a in media_items if a["kind"] == "image"]
+    videos = [a for a in media_items if a["kind"] == "video"]
+    # 非图片/视频附件在正文里留占位
+    for a in all_atts:
+        if a["kind"] in ("image", "video"):
+            continue
+        label = _label_for(a["kind"])
+        if label not in text:
+            text = (text + " " + label).strip()
+    # 图片/视频也留一个占位（模板文本里已带 [图片] 就不重复）
+    if images and "[图片]" not in text:
         text = (text + " [图片]").strip() if text.strip() else "[图片]"
-    if extra:
-        text = (text + " " + "".join(extra)).strip()
+    if videos and "[视频]" not in text:
+        text = (text + " [视频]").strip() if text.strip() else "[视频]"
     if not text:
         text = "[消息]"
-    if len(text) > text_limit:
-        text = text[:max(1, text_limit - 1)] + "…"
+    limit = max(1, int(text_limit or 500))
+    if mtype in (102, 103):
+        fl = int(forward_limit or 0)
+        if fl > 0:
+            limit = max(limit, fl)
+    if len(text) > limit:
+        text = text[:max(1, limit - 1)] + "…"
     text = hard_wrap(text)
-    if len(text) > text_limit:
-        text = text[:max(1, text_limit - 1)] + "…"
+    if len(text) > limit:
+        text = text[:max(1, limit - 1)] + "…"
 
     return {
         "msg_id": msg_id,
@@ -209,6 +387,8 @@ def parse_event(name: str, data: dict, text_limit: int = 500) -> dict | None:
         "is_self": 0,                        # 机器人收不到自己发的消息
         "text": text,
         "images": images,
+        "videos": videos,
+        "media_items": media_items,
         "ts": ts,
         "ev": str(name or ""),               # 事件名：区分 @ 触发与群全量
         # @ 判定：群场景下 mentions.is_you 最可靠（实测），事件名只作兼容兜底。

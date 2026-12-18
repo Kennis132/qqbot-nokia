@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -37,6 +38,7 @@ import botws                                          # noqa: E402
 import compat                                         # noqa: E402
 import config                                         # noqa: E402
 import events                                         # noqa: E402
+import media as media_mod                             # noqa: E402
 import mock_bot                                       # noqa: E402
 import render                                         # noqa: E402
 from operamini_probe import OPERA_MINI_UA, audit       # noqa: E402
@@ -608,6 +610,204 @@ def main() -> int:
           len(state.sent) == before and "名册" in loc,
           "%d → %d  %s" % (before, len(state.sent), loc[:70]))
     cfg["bot_at"] = True
+
+    # ============================================================ H 聊天记录与视频
+    print("\n[H] 合并转发聊天记录与视频首帧")
+    # 官方把合并转发渲染成模板文本放在 msg_elements[].content（实测格式）：
+    # === 消息 N === / [消息内容] / [发送者] / [附件1] … URL:…
+    FWD_TPL = (
+        "[群聊的聊天记录]\n"
+        "=== 消息 1 ===\n[消息内容] 你好\n[发送者] 甲\n"
+        "[附件1] 类型:图片 文件名:a.jpg 尺寸:100x100 大小:10KB "
+        "URL:https://example.invalid/a.jpg\n\n"
+        "=== 消息 2 ===\n[消息内容] 在的\n[发送者] 乙"
+    )
+    ev_fwd = mock_bot.event(
+        "FWD1", "", group="G_FWD", user="U_F", nickname="阿肯",
+        message_type=102, msg_elements=[{"message_type": 102, "content": FWD_TPL}])
+    mf = events.parse_event("GROUP_MESSAGE_CREATE", ev_fwd,
+                            text_limit=500, forward_limit=1200)
+    check("合并转发（102）模板正文被取出",
+          bool(mf) and "=== 消息 1 ===" in mf["text"]
+          and "你好" in mf["text"] and "在的" in mf["text"],
+          str(mf and mf["text"])[:100])
+    check("聊天记录里的图片从模板行抽成附件",
+          bool(mf) and len(mf["images"]) == 1
+          and mf["images"][0]["url"] == "https://example.invalid/a.jpg",
+          str(mf and mf["images"]))
+    check("聊天记录里长附件 URL 不进正文",
+          bool(mf) and "example.invalid/a.jpg" not in mf["text"],
+          str(mf and mf["text"])[:120])
+
+    # 实测 2026-12-18 真事件：聊天记录（102）的模板直接放在 content 里，
+    # **没有 msg_elements**；一条转发里含两张图片，模板行之间有空行。
+    REAL_TPL = (
+        "[Kenny的聊天记录]\n"
+        "=== 消息 1 ===\n[发送者] Kenny\n"
+        "[附件1] 类型:图片 文件名:a.png 尺寸:900x1200 大小:234.2KB "
+        "URL:https://example.invalid/1.png\n\n"
+        "=== 消息 2 ===\n[发送者] Kenny\n"
+        "[附件1] 类型:图片 文件名:b.png 尺寸:1220x1732 大小:133.2KB "
+        "URL:https://example.invalid/2.png\n"
+    )
+    ev_real = mock_bot.event(
+        "FWDREAL", REAL_TPL, group="G_MULTI", user="U_F", nickname="Kenny",
+        message_type=102)
+    mr = events.parse_event("GROUP_MESSAGE_CREATE", ev_real,
+                            text_limit=500, forward_limit=1200)
+    check("聊天记录模板直接在 content 时也能解析（无 msg_elements）",
+          bool(mr) and "=== 消息 1 ===" in mr["text"]
+          and "=== 消息 2 ===" in mr["text"]
+          and "[附件1]" not in mr["text"],
+          str(mr and mr["text"])[:160])
+    check("聊天记录里多张图片全部抽成附件（不只剩第一张）",
+          bool(mr) and len(mr["images"]) == 2
+          and [i["url"] for i in mr["images"]] ==
+          ["https://example.invalid/1.png", "https://example.invalid/2.png"],
+          str(mr and mr["images"]))
+    check("聊天记录模板抽掉 URL 后不残留空行",
+          bool(mr) and "\n\n" not in mr["text"]
+          and "example.invalid" not in mr["text"],
+          repr(mr and mr["text"])[:160])
+
+    long_tpl = "=== 消息 1 ===\n[消息内容] " + ("长" * 700) + "\n[发送者] 甲"
+    ev_long = mock_bot.event(
+        "FWD2", "", group="G_FWD", user="U_F", message_type=102,
+        msg_elements=[{"message_type": 102, "content": long_tpl}])
+    ml = events.parse_event("GROUP_MESSAGE_CREATE", ev_long,
+                            text_limit=500, forward_limit=1200)
+    check("聊天记录按 forward_limit 放宽，不被 500 字截断",
+          bool(ml) and len(ml["text"]) > 500 and "…" not in ml["text"][-2:],
+          "len=%d" % len(ml["text"] if ml else ""))
+
+    ev_nest = mock_bot.event(
+        "FWD3", "", group="G_FWD", user="U_F", message_type=102,
+        msg_elements=[{"message_type": 102, "content": "外层标题",
+                       "msg_elements": [{"message_type": 102,
+                                         "content": "内层正文"}]}])
+    mn = events.parse_event("GROUP_MESSAGE_CREATE", ev_nest,
+                            text_limit=500, forward_limit=1200)
+    check("嵌套聊天记录（msg_elements 递归）能展开",
+          bool(mn) and "外层标题" in mn["text"] and "内层正文" in mn["text"],
+          str(mn and mn["text"])[:100])
+
+    ev_quote = mock_bot.event(
+        "QUOTE1", "好像破产了", group="G_FWD", user="U_F", message_type=103,
+        msg_elements=[{"message_type": 103, "content": "被引用的原话"}])
+    mq = events.parse_event("GROUP_MESSAGE_CREATE", ev_quote,
+                            text_limit=500, forward_limit=1200)
+    check("引用消息（103）正文与被引用内容都保留",
+          bool(mq) and "好像破产了" in mq["text"]
+          and "被引用的原话" in mq["text"] and "[引用]" in mq["text"],
+          str(mq and mq["text"])[:100])
+
+    ev_vid = mock_bot.event(
+        "VID1", "", user="U_VID",
+        attachments=[{"content_type": "video/mp4", "filename": "a.mp4",
+                      "url": "https://example.invalid/v.mp4"}])
+    mv = events.parse_event("C2C_MESSAGE_CREATE", ev_vid)
+    check("视频附件识别为 video 且正文留 [视频]",
+          bool(mv) and len(mv["videos"]) == 1 and "[视频]" in mv["text"]
+          and len(mv["media_items"]) == 1,
+          str(mv and (mv["text"], mv["videos"])))
+    ev_vidc = mock_bot.event(
+        "VID2", "", user="U_VID",
+        attachments=[{"content_type": "video/mp4",
+                      "url": "https://example.invalid/v2.mp4",
+                      "cover": "https://example.invalid/c.jpg"}])
+    mvc = events.parse_event("C2C_MESSAGE_CREATE", ev_vidc)
+    check("视频自带封面字段时记录 thumb（优先于抽帧）",
+          bool(mvc) and mvc["videos"][0].get("thumb")
+          == "https://example.invalid/c.jpg",
+          str(mvc and mvc["videos"]))
+
+    M = app.MEDIA
+    FF = M.ffmpeg if M else ""
+    if FF and M:
+        check("自动探测到 ffmpeg", bool(FF), FF)
+        vpath = tmp / "selftest.mp4"
+        gen = subprocess.run(
+            [FF, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-f", "lavfi", "-i", "color=c=red:s=64x64:d=0.3",
+             "-pix_fmt", "yuv420p", "-c:v", "libx264", "-movflags",
+             "+faststart", str(vpath)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        raw_v = vpath.read_bytes() if vpath.is_file() else b""
+        ok_f, frame, err_f = M._frame_from_video_bytes(raw_v, "selftestvid")
+        ok_b, jpg, w_v, h_v, err_b = (M.build(frame) if ok_f else
+                                      (False, b"", 0, 0, err_f))
+        check("ffmpeg 从 mp4 抽出第一帧并缩成 JPEG",
+              gen.returncode == 0 and ok_f and ok_b
+              and jpg[:2] == b"\xff\xd8" and 0 < w_v <= cfg["image_max_width"],
+              "gen=%s frame=%s build=%s %dx%d %s" % (
+                  gen.returncode, ok_f, ok_b, w_v, h_v,
+                  (err_f or err_b)[:60]))
+    else:
+        ok("本机无 ffmpeg：跳过实际解码（视频降级为占位）")
+
+    m_no = media_mod.Media(tmp / "media_noff", dict(cfg, ffmpeg_path=""))
+    m_no.ffmpeg = ""
+    ok_no, err_no, _w, _h = m_no.ensure(
+        "m" + "0" * 14, "https://example.invalid/v.mp4", kind="video")
+    check("没 ffmpeg 时给中文提示且不崩",
+          not ok_no and "ffmpeg" in err_no, err_no)
+
+    # 视频首帧走同一套 /i 图片出口；会话页要带 alt=视频首帧
+    try:
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (200, 30, 30)).save(buf, "JPEG")
+        tiny_jpg = buf.getvalue()
+    except Exception:                                    # noqa: BLE001
+        tiny_jpg = b""
+    if tiny_jpg and M:
+        VKEY = media_mod.key_for("https://example.invalid/thumbvid.mp4")
+        M.path(VKEY).write_bytes(tiny_jpg)
+        st.media_register(VKEY, "https://example.invalid/thumbvid.mp4", "video")
+        st.media_mark(VKEY, "ok", 64, 48)
+        VCONV = "g:G_VIDEO"
+        st.put_message({
+            "msg_id": "VIDMSG1", "conv": VCONV, "kind": "group",
+            "peer": "G_VIDEO", "sender_name": "甲", "text": "[视频]",
+            "media": VKEY, "ts": int(time.time())}, unread_delta=0)
+        s, h, b = request("GET", BASE + "/i" + Q + "&k=" + VKEY)
+        check("视频首帧 /i 返回 JPEG", s == 200 and b[:2] == b"\xff\xd8",
+              "status=%s len=%d" % (s, len(b)))
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + VCONV + "&au=0")
+        vpage = txt(b)
+        check("会话页视频消息显示首帧缩略图",
+              '<img class="pic"' in vpage and 'alt="视频首帧"' in vpage,
+              vpage[:160])
+        check("视频消息保留 [视频] 标识", "[视频]" in vpage)
+        audit_page("视频会话页", b, cfg["max_page_bytes"])
+
+        # 合并转发里多张图片：全部登记、缓存并渲染在同一消息下
+        K1 = media_mod.key_for("https://example.invalid/1.png")
+        K2 = media_mod.key_for("https://example.invalid/2.png")
+        M.path(K1).write_bytes(tiny_jpg)
+        M.path(K2).write_bytes(tiny_jpg)
+        app.ingest(mr)
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=g:G_MULTI&au=0")
+        mpage = txt(b)
+        check("合并转发多张图片全部显示缩略图",
+              s == 200 and mpage.count('<img class="pic"') == 2
+              and K1 in mpage and K2 in mpage, mpage[:300])
+        check("多图占位 [图片] 全部被缩略图替换，不残留文字占位",
+              "[图片]" not in mpage and "点开加载" not in mpage, mpage[:300])
+        check("删掉占位行后聊天记录不留空行",
+              "Kenny<br><br>" not in mpage, mpage[:300])
+        audit_page("多图聊天记录会话页", b, cfg["max_page_bytes"])
+
+    # 聊天记录入库后会话页可见（不只有发送者占位）
+    app.ingest(mf)
+    s, h, b = request("GET", BASE + "/c" + Q + "&k=g:G_FWD&au=0")
+    fpage = txt(b)
+    check("会话页能读到合并转发聊天记录",
+          s == 200 and "你好" in fpage and "在的" in fpage, fpage[:200])
+    check("会话页显示引用/转发内容而不是空占位",
+          "=== 消息 1 ===" in fpage, fpage[:200])
+    audit_page("聊天记录会话页", b, cfg["max_page_bytes"])
 
     # ============================================================ G 记录顺序
     # 实测踩过的错位：同一秒内「我发的」和「对方刚发的」都 ts 相同，
