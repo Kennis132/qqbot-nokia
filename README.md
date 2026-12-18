@@ -184,10 +184,24 @@ RFC6455（握手 / 掩码 / 分片 / ping-pong / 心跳 / resume），约 400 �
 手机字体没有 emoji 字形 → 服务端用 Segoe UI Emoji 渲染成 20px PNG，页面只收图片。
 图片下载后缩到 200px 宽 JPEG（动图只取第一帧），收到即后台预取。
 
+### 合并转发聊天记录与视频
+
+- **合并转发**（`message_type=102`）与**引用消息**（`103`）会递归展开 `msg_elements`；
+  实测官方也把聊天记录模板直接放在 `content`（此时没有 `msg_elements`），同样解析。
+  模板里的 `[附件N] … URL:…` 行抽成真实附件，长 URL 不进正文；一条转发里的多张图片
+  全部缓存，并在同一条消息下逐张显示缩略图。聊天记录正文上限用 `forward_limit`
+  （默认 1200 字，普通消息仍是 `message_limit`）。
+- **视频首帧**：官方视频附件只有 `video/mp4` 的下载 URL，**没有封面字段**。服务端下载
+  mp4 后由 ffmpeg 抽第一帧（HEVC/hvc1 也能解），缩成 200px JPEG 走 `/i` 出口显示；
+  事件若自带 `cover / thumb / preview` 字段则优先用原封面。
+- 限制与配置：视频单文件上限 `video_max_bytes`（默认 16MB）、抽帧超时 `video_timeout`
+  （默认 20 秒）；`ffmpeg_path` 留空时自动探测（PATH → `FFMPEG_PATH` → imageio-ffmpeg）。
+  找不到 ffmpeg 时优雅降级为 `[视频]` 占位，不影响启动。
+
 ## 自检
 
 ```bash
-python tools/selftest.py     # 108 项，离线，不需要真凭据
+python tools/selftest.py     # 215 项，离线，不需要真凭据
 ```
 
 mock 里**包含一个真的 WebSocket 服务端**，所以握手、掩码、超长帧、事件分发都是真跑过的，
