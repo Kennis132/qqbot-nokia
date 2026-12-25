@@ -809,6 +809,267 @@ def main() -> int:
           "=== 消息 1 ===" in fpage, fpage[:200])
     audit_page("聊天记录会话页", b, cfg["max_page_bytes"])
 
+    # ============================================================ I 消息收藏
+    # 设计约定：收藏 = 文字快照 + 图片副本（data/favorites/），与媒体缓存解耦；
+    # 未缓存的图片不触发同步下载、不建空收藏；已收藏不重复建记录。
+    print("\n[I] 消息收藏")
+    if tiny_jpg and M:
+        FCONV = "g:FAV0000000000000000000000000000"
+        fnow = int(time.time())
+        FAV_URL1 = "https://example.invalid/fav1.png"
+        FAV_URL2 = "https://example.invalid/fav2.png"
+        FAV_URLV = "https://example.invalid/favv.mp4"
+        FAV_URLU = "https://example.invalid/nocache.png"
+        FK1 = media_mod.key_for(FAV_URL1)
+        FK2 = media_mod.key_for(FAV_URL2)
+        FKV = media_mod.key_for(FAV_URLV)
+        FKU = media_mod.key_for(FAV_URLU)
+        for _k, _u, _kind in ((FK1, FAV_URL1, "image"),
+                              (FK2, FAV_URL2, "image"),
+                              (FKV, FAV_URLV, "video")):
+            M.path(_k).write_bytes(tiny_jpg)
+            st.media_register(_k, _u, _kind)
+            st.media_mark(_k, "ok", 64, 48)
+        st.media_register(FKU, FAV_URLU, "image")    # 已登记但故意不写缓存文件
+        for _mid, _who, _text, _media, _ts in (
+                ("FAVIMG1", "甲", "[图片]", FK1, fnow),
+                ("FAVTXT1", "乙", "这条只收藏文字", "", fnow + 1),
+                ("FAVMULTI1", "丙", "聊天记录\n[图片]中间说明\n[图片]结尾",
+                 FK1 + "," + FK2, fnow + 2),
+                ("FAVVID1", "丁", "[视频]", FKV, fnow + 3),
+                ("FAVUNC1", "戊", "[图片]", FKU, fnow + 4)):
+            st.put_message({"msg_id": _mid, "conv": FCONV, "kind": "group",
+                            "peer": FCONV[2:], "sender_name": _who,
+                            "sender_id": "U_FAV", "text": _text,
+                            "media": _media, "ts": _ts}, unread_delta=0)
+        rid_of = {m["msg_id"]: int(m["rid"]) for m in st.messages(FCONV, 20)}
+        check("消息带行号 rid（收藏链接用）",
+              all(rid_of.get(x) for x in ("FAVIMG1", "FAVTXT1", "FAVVID1")),
+              str(rid_of))
+
+        # 会话页出现「收藏」入口
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV + "&au=0")
+        favchat = txt(b)
+        check("会话页每条消息带收藏入口",
+              s == 200 and favchat.count("/fav/add") >= 5, favchat[:200])
+        audit_page("带收藏入口的会话页", b, cfg["max_page_bytes"])
+
+        # 收藏图片消息：副本文件落到 data/favorites/
+        base_fav = st.fav_count()
+        s, h, b = request("GET", BASE + "/fav/add" + Q + "&k=" + FCONV
+                          + "&id=%d&pg=1" % rid_of["FAVIMG1"])
+        loc = urllib.parse.unquote(h.get("Location", ""))
+        check("收藏图片消息 → 302 回会话页并提示",
+              s == 302 and "/c?" in loc and "已收藏" in loc, loc[:100])
+        f_img = st.fav_find("FAVIMG1")
+        check("收藏记录已入库", bool(f_img) and int(f_img["id"]) > 0, str(f_img))
+        check("收藏数 +1", st.fav_count() == base_fav + 1,
+              "%d → %d" % (base_fav, st.fav_count()))
+        img_id = int(f_img["id"]) if f_img else 0
+        img_files = st.fav_files(img_id)
+        check("图片副本复制到 data/favorites/",
+              len(img_files) == 1
+              and img_files[0]["name"] == "f%d-0.jpg" % img_id
+              and (app.FAV_DIR / img_files[0]["name"]).is_file()
+              and (app.FAV_DIR / img_files[0]["name"]).read_bytes() == tiny_jpg,
+              str(img_files))
+        check("收藏时记下图片尺寸",
+              bool(img_files) and int(img_files[0]["w"]) == 64
+              and int(img_files[0]["h"]) == 48, str(img_files[:1]))
+        check("图片消息收藏快照去掉 [图片] 占位",
+              bool(f_img) and "[图片]" not in str(f_img["text"]),
+              repr(f_img and f_img["text"]))
+
+        # 重复收藏同一条：不重复建记录，直接去详情
+        s, h, b = request("GET", BASE + "/fav/add" + Q + "&k=" + FCONV
+                          + "&id=%d" % rid_of["FAVIMG1"])
+        loc = urllib.parse.unquote(h.get("Location", ""))
+        check("重复收藏 → 跳到已有收藏详情，不新增记录",
+              s == 302 and "/fav/v?" in loc and ("id=%d" % img_id) in loc
+              and st.fav_count() == base_fav + 1,
+              "%s / count=%d" % (loc[:70], st.fav_count()))
+        check("重复收藏不产生重复副本文件",
+              len(list(app.FAV_DIR.glob("f%d-*.jpg" % img_id))) == 1,
+              str(list(app.FAV_DIR.glob("f%d-*.jpg" % img_id))))
+
+        # 会话页已收藏标记
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV + "&au=0")
+        favchat2 = txt(b)
+        check("已收藏消息显示「已收藏」并链到详情",
+              "/fav/v?" in favchat2 and ("id=%d" % img_id) in favchat2
+              and "已收藏" in favchat2,
+              favchat2[:200])
+
+        # 纯文字消息
+        s, h, b = request("GET", BASE + "/fav/add" + Q + "&k=" + FCONV
+                          + "&id=%d" % rid_of["FAVTXT1"])
+        f_txt = st.fav_find("FAVTXT1")
+        check("纯文字消息也能收藏（文字快照，无文件）",
+              bool(f_txt) and "这条只收藏文字" in str(f_txt["text"])
+              and st.fav_files(int(f_txt["id"])) == [], str(f_txt))
+
+        # 多图消息（合并转发）：全部图片一起保存
+        s, h, b = request("GET", BASE + "/fav/add" + Q + "&k=" + FCONV
+                          + "&id=%d" % rid_of["FAVMULTI1"])
+        f_multi = st.fav_find("FAVMULTI1")
+        multi_id = int(f_multi["id"]) if f_multi else 0
+        multi_files = st.fav_files(multi_id)
+        check("多图消息全部图片一起收藏",
+              len(multi_files) == 2
+              and [x["name"] for x in multi_files] ==
+              ["f%d-0.jpg" % multi_id, "f%d-1.jpg" % multi_id],
+              str(multi_files))
+        check("多图收藏快照按张数消掉 [图片] 占位",
+              bool(f_multi) and "[图片]" not in str(f_multi["text"])
+              and "聊天记录" in str(f_multi["text"])
+              and "中间说明" in str(f_multi["text"]),
+              repr(f_multi and f_multi["text"]))
+
+        # 视频消息：保存首帧并标记 video
+        s, h, b = request("GET", BASE + "/fav/add" + Q + "&k=" + FCONV
+                          + "&id=%d" % rid_of["FAVVID1"])
+        f_vid = st.fav_find("FAVVID1")
+        vid_id = int(f_vid["id"]) if f_vid else 0
+        vid_files = st.fav_files(vid_id)
+        check("视频消息收藏保存首帧并标记 video",
+              bool(f_vid) and len(vid_files) == 1
+              and vid_files[0]["kind"] == "video"
+              and "[视频]" in str(f_vid["text"]), str(vid_files))
+
+        # 图片未缓存：拒绝收藏，不留空记录
+        cnt_before = st.fav_count()
+        s, h, b = request("GET", BASE + "/fav/add" + Q + "&k=" + FCONV
+                          + "&id=%d" % rid_of["FAVUNC1"])
+        loc = urllib.parse.unquote(h.get("Location", ""))
+        check("图片未缓存 → 提示先点开加载，不建空收藏",
+              s == 302 and "先点开" in loc and st.fav_count() == cnt_before
+              and st.fav_find("FAVUNC1") is None, loc[:110])
+
+        # 伪造：k 与消息实际会话不一致
+        cnt_before = st.fav_count()
+        s, h, b = request("GET", BASE + "/fav/add" + Q + "&k=u:OTHERCONV"
+                          + "&id=%d" % rid_of["FAVTXT1"])
+        loc = urllib.parse.unquote(h.get("Location", ""))
+        check("伪造其他会话的收藏请求被拒",
+              s == 302 and "不存在" in loc and st.fav_count() == cnt_before,
+              loc[:100])
+
+        # 收藏夹列表
+        s, h, b = request("GET", BASE + "/fav" + Q)
+        favpage = txt(b)
+        check("收藏夹 200 且列出收藏",
+              s == 200 and "甲" in favpage and "这条只收藏文字" in favpage
+              and "丁" in favpage, favpage[:220])
+        check("收藏夹按收藏时间倒序（最新在最前）",
+              favpage.find("丁") >= 0 and favpage.find("甲") >= 0
+              and favpage.find("丁") < favpage.find("甲"),
+              "%d vs %d" % (favpage.find("丁"), favpage.find("甲")))
+        check("收藏夹列表显示首图缩略图",
+              ('class="pic"' in favpage) and "/fav/i?" in favpage
+              and ("id=%d&n=0" % img_id) in favpage
+              and "视频首帧" in favpage, favpage[:300])
+        audit_page("收藏夹页", b, cfg["max_page_bytes"])
+
+        # 分页（临时调小每页条数）
+        old_fps = cfg.get("fav_page_size")
+        cfg["fav_page_size"] = 2
+        s, h, b = request("GET", BASE + "/fav" + Q + "&pg=1")
+        p1 = txt(b)
+        s2, h2, b2 = request("GET", BASE + "/fav" + Q + "&pg=2")
+        p2 = txt(b2)
+        cfg["fav_page_size"] = old_fps
+        check("收藏夹分页：第 1 页有下一页、第 2 页有上一页",
+              s == 200 and s2 == 200 and "下一页" in p1 and "上一页" in p2
+              and "1/2" in p1 and "2/2" in p2, p1[:120])
+
+        # 收藏详情
+        s, h, b = request("GET", BASE + "/fav/v" + Q + "&id=%d" % img_id)
+        detail = txt(b)
+        check("收藏详情显示发送者与图片",
+              s == 200 and "甲" in detail
+              and ("id=%d&n=0" % img_id) in detail
+              and 'alt="图片"' in detail, detail[:300])
+        check("收藏详情有取消收藏入口",
+              "/fav/del?" in detail and ("id=%d" % img_id) in detail)
+        audit_page("收藏详情页", b, cfg["max_page_bytes"])
+
+        s, h, b = request("GET", BASE + "/fav/v" + Q + "&id=%d" % multi_id)
+        mdetail = txt(b)
+        check("多图收藏详情同时显示两张本地图",
+              mdetail.count('class="pic"') == 2
+              and ("id=%d&n=1" % multi_id) in mdetail, mdetail[:300])
+        check("多图收藏详情显示清理后的文字",
+              "中间说明" in mdetail and "[图片]" not in mdetail, mdetail[:200])
+
+        s, h, b = request("GET", BASE + "/fav/v" + Q + "&id=%d" % vid_id)
+        vdetail = txt(b)
+        check("视频收藏详情标为视频首帧",
+              'alt="视频首帧"' in vdetail and "[视频]" in vdetail, vdetail[:200])
+
+        s, h, b = request("GET", BASE + "/fav/v" + Q + "&id=%d" % int(f_txt["id"]))
+        check("纯文字收藏详情显示全文",
+              s == 200 and "这条只收藏文字" in txt(b), txt(b)[:160])
+        s, h, b = request("GET", BASE + "/fav/v" + Q + "&id=999999")
+        check("不存在的收藏 → 提示页",
+              s == 200 and "不存在" in txt(b), txt(b)[:100])
+
+        # 收藏图片出口（本地文件直出）
+        s, h, b = request("GET", BASE + "/fav/i" + Q + "&id=%d&n=0" % img_id)
+        check("收藏图片出口直接返回本地 JPEG",
+              s == 200 and b == tiny_jpg
+              and "image/jpeg" in h.get("Content-Type", ""),
+              "status=%s len=%d ct=%s" % (s, len(b), h.get("Content-Type")))
+        s, h, b = request("GET", BASE + "/fav/i" + Q + "&id=%d&n=9" % img_id)
+        check("收藏图片序号不存在 → 404", s == 404, "status=%s" % s)
+        s, h, b = request("GET", BASE + "/fav/i" + Q + "&id=999999&n=0")
+        check("收藏 id 不存在 → 404", s == 404, "status=%s" % s)
+
+        # 关键：删掉媒体缓存后，收藏图仍可读（与 data/media/ 完全解耦）
+        M.path(FK2).unlink()
+        st._db.execute("UPDATE media SET state='gone' WHERE key=?", (FK2,))
+        st._db.commit()
+        s, h, b = request("GET", BASE + "/fav/i" + Q + "&id=%d&n=1" % multi_id)
+        check("媒体缓存删除后收藏图仍可读",
+              s == 200 and b == tiny_jpg and not M.path(FK2).exists(),
+              "status=%s len=%d" % (s, len(b)))
+        s, h, b = request("GET", BASE + "/fav/v" + Q + "&id=%d" % multi_id)
+        check("媒体缓存删除后多图详情仍显示全部图片",
+              txt(b).count('class="pic"') == 2, txt(b)[:200])
+
+        # 鉴权
+        s, h, b = request("GET", BASE + "/fav")
+        check("未带令牌访问收藏夹 → 口令页",
+              s == 200 and "需要访问口令" in txt(b)
+              and "/fav/add" not in txt(b), txt(b)[:120])
+        s, h, b = request("GET", BASE + "/fav/i?id=%d&n=0" % img_id)
+        check("未带令牌取收藏图 → 不给图片",
+              b[:2] != b"\xff\xd8" and "需要访问口令" in txt(b), txt(b)[:80])
+
+        # 取消收藏：记录与副本文件一起清掉
+        s, h, b = request("GET", BASE + "/fav/del" + Q + "&id=%d" % img_id)
+        loc = urllib.parse.unquote(h.get("Location", ""))
+        check("取消收藏 → 302 回收藏夹并提示",
+              s == 302 and "/fav" in loc and "已取消收藏" in loc, loc[:80])
+        check("取消收藏后记录与副本文件都删掉",
+              st.fav_find("FAVIMG1") is None
+              and not (app.FAV_DIR / ("f%d-0.jpg" % img_id)).exists()
+              and st.fav_count() == base_fav + 3,
+              "count=%d" % st.fav_count())
+        s, h, b = request("GET", BASE + "/fav/i" + Q + "&id=%d&n=0" % img_id)
+        check("取消收藏后旧图片地址 404", s == 404, "status=%s" % s)
+        s, h, b = request("GET", BASE + "/fav/del" + Q + "&id=999999")
+        check("取消不存在的收藏不报错（302 提示）",
+              s == 302 and "不存在" in urllib.parse.unquote(h.get("Location", "")),
+              h.get("Location", "")[:80])
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV + "&au=0")
+        after_del = txt(b)
+        check("取消收藏后会话页恢复「收藏」入口（其余已收藏不变）",
+              after_del.count("/fav/add") == 2
+              and after_del.count("/fav/v?") == 3, after_del[:160])
+
+        s, h, b = request("GET", BASE + "/s" + Q)
+        check("状态页显示收藏数", "收藏数" in txt(b), txt(b)[:160])
+
     # ============================================================ G 记录顺序
     # 实测踩过的错位：同一秒内「我发的」和「对方刚发的」都 ts 相同，
     # 旧排序第二键是 msg_id（`local-` 小写 l vs `ROBOT1.0_` 大写 R），

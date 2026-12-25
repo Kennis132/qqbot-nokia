@@ -93,6 +93,13 @@ def _drop_pic_placeholder(text: str) -> str:
     return "\n".join(lines)
 
 
+def drop_pic_placeholders(text: str, n: int) -> str:
+    """按图片张数删掉 `[图片]` 占位（收藏快照与聊天页同一规则）。"""
+    for _ in range(max(0, int(n or 0))):
+        text = _drop_pic_placeholder(text)
+    return text
+
+
 def text_html(text: str, budget: int = 999, used: list | None = None) -> str:
     """文本 → HTML：emoji 换成小图片，其余转义。
 
@@ -208,7 +215,8 @@ def _head(title: str, sub: str = "") -> str:
 
 
 def _bar(cfg: dict, unread: int = 0) -> str:
-    bits = [a(url("/"), "会话"), a(url("/p"), "已发现"), a(url("/s"), "状态")]
+    bits = [a(url("/"), "会话"), a(url("/p"), "已发现"), a(url("/fav"), "收藏"),
+            a(url("/s"), "状态")]
     if unread:
         bits.append('<span class="un">未读 %d</span>' % int(unread))
     return '<div class="bar">%s</div>' % " · ".join(bits)
@@ -361,10 +369,19 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
                 raw_text = _drop_pic_placeholder(raw_text)
         raw_text = raw_text.strip()
         body = text_html(md_plain(raw_text), budget=remaining, used=used)
+        # 收藏入口：未收藏 → 「收藏」（存到服务端本地）；已收藏 → 「已收藏」进详情
+        rid = int(m.get("rid") or 0)
+        fav_id = int(m.get("fav_id") or 0)
+        fav_html = ""
+        if fav_id:
+            fav_html = ' · %s' % a(url("/fav/v", id=fav_id), "已收藏")
+        elif rid:
+            fav_html = ' · %s' % a(url("/fav/add", k=k, id=rid, pg=page_no), "收藏")
         out.append('<div class="msg"><span class="who %s">%s</span> '
-                   '<span class="tm">%s</span><br><div class="tx">%s</div></div>' % (
+                   '<span class="tm">%s</span><span class="t">%s</span><br>'
+                   '<div class="tx">%s</div></div>' % (
                        cls, esc(clip(who, 12)),
-                       esc(fmt_time(m.get("ts"))), body))
+                       esc(fmt_time(m.get("ts"))), fav_html, body))
         for p in pics:
             if not isinstance(p, dict):
                 continue
@@ -475,6 +492,82 @@ def peers_body(cfg: dict, which: str, items: list[dict],
     return "".join(out)
 
 
+def fav_list_body(cfg: dict, favs: list[dict], page_no: int, pages: int,
+                  info: str = "") -> str:
+    """收藏夹列表：按收藏时间倒序，每条显示发送者、时间、摘要与首图。"""
+    out = [_head(cfg.get("title") or "QQ 轻聊", "收藏"), _bar(cfg)]
+    if info:
+        out.append('<div class="ok">%s</div>' % esc(info))
+    if not favs:
+        out.append('<p class="dim">还没有收藏。打开一条消息，点它旁边的「收藏」，'
+                   '图片会保存到服务端本地。</p>')
+        out.append('<div class="nav">%s</div>' % a(url("/"), "回会话列表", "nb"))
+        return "".join(out)
+    for f in favs:
+        fid = f.get("id")
+        who = "我" if f.get("is_self") else (f.get("sender_name") or "?")
+        files = f.get("files") or []
+        text = clip(str(f.get("text") or "").replace("\n", " "), 30)
+        if not text:
+            if files:
+                text = "[视频]" if str(files[0].get("kind")) == "video" else "[图片]"
+            else:
+                text = "[消息]"
+        out.append('<div class="row"><span class="n">%s</span> '
+                   '<span class="t">%s</span><br><span class="t">%s</span> %s</div>' % (
+                       a(url("/fav/v", id=fid), clip(str(who), 10)),
+                       esc(fmt_time(f.get("created_ts"))),
+                       esc(text),
+                       a(url("/fav/v", id=fid), "查看", "nb")))
+        if files:
+            first = files[0]
+            fw = int(first.get("w") or 0) or 200
+            fh = int(first.get("h") or 0) or 150
+            ihref = url("/fav/i", id=fid, n=first.get("ord"))
+            vhref = url("/fav/v", id=fid)
+            out.append('<a href="%s"><img class="pic" src="%s" width="%d" '
+                       'height="%d" alt="%s" border="0"></a>' % (
+                           url_safe(vhref), url_safe(ihref), fw, fh,
+                           "视频首帧" if str(first.get("kind")) == "video" else "图片"))
+            if len(files) > 1:
+                out.append('<div class="dim">共 %d 张</div>' % len(files))
+    out.append(_pager("/fav", page_no, pages))
+    out.append('<div class="nav">%s · <span class="dim">共 %d 条</span></div>' % (
+        a(url("/"), "回会话列表"), len(favs)))
+    return "".join(out)
+
+
+def fav_detail_body(cfg: dict, fav: dict) -> str:
+    """收藏详情：完整文字快照 + 全部本地图片。"""
+    out = [_head(cfg.get("title") or "QQ 轻聊", "收藏"), _bar(cfg)]
+    files = fav.get("files") or []
+    who = "我" if fav.get("is_self") else (fav.get("sender_name") or "?")
+    out.append('<div class="msg"><span class="who %s">%s</span> '
+               '<span class="tm">%s</span></div>' % (
+                   "me" if fav.get("is_self") else "",
+                   esc(clip(str(who), 12)),
+                   esc(fmt_time(fav.get("orig_ts")))))
+    text = str(fav.get("text") or "")
+    if text:
+        out.append('<div class="tx">%s</div>' % text_html(
+            text, budget=int(cfg.get("emoji_per_page") or 32), used=[0]))
+    for f in files:
+        fw = int(f.get("w") or 0) or 200
+        fh = int(f.get("h") or 0) or 150
+        ihref = url("/fav/i", id=fav.get("id"), n=f.get("ord"))
+        out.append('<a href="%s"><img class="pic" src="%s" width="%d" '
+                   'height="%d" alt="%s" border="0"></a>' % (
+                       url_safe(ihref), url_safe(ihref), fw, fh,
+                       "视频首帧" if str(f.get("kind")) == "video" else "图片"))
+    out.append('<div class="dim">收藏于 %s · 本地文件 %d 个</div>' % (
+        esc(fmt_time(fav.get("created_ts"))), len(files)))
+    out.append('<div class="nav">%s · %s</div>' % (
+        a(url("/fav/del", id=fav.get("id")), "取消收藏", "nb"),
+        a(url("/fav"), "收藏夹", "nb")))
+    out.append('<div class="nav">%s</div>' % a(url("/"), "回会话列表"))
+    return "".join(out)
+
+
 def status_body(cfg: dict, ping: dict, stats: dict,
                 ws: dict | None = None,
                 media: dict | None = None) -> str:
@@ -510,6 +603,7 @@ def status_body(cfg: dict, ping: dict, stats: dict,
     for label, val in (
         ("消息总数", stats.get("messages", 0)),
         ("会话数", stats.get("conversations", 0)),
+        ("收藏数", stats.get("favorites", 0)),
         ("未读", stats.get("unread", 0)),
         ("最后事件", stats.get("last_event", "-")),
         ("页面口令", "已启用" if cfg.get("access_code") else "未设（危险）"),

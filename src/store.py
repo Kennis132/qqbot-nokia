@@ -80,6 +80,32 @@ CREATE TABLE IF NOT EXISTS bots (
     cnt      INTEGER DEFAULT 1,
     seen     INTEGER DEFAULT 0
 );
+
+-- 消息收藏：把某条消息（文字快照 + 图片副本）固定保存到服务端本地。
+-- 图片副本放 data/favorites/，与 data/media/ 完全分开 —— 媒体缓存清理、
+-- 或 QQ 临时图片链接过期后，收藏里的图仍然可读。
+CREATE TABLE IF NOT EXISTS favorites (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_id      TEXT NOT NULL UNIQUE,
+    conv        TEXT DEFAULT '',
+    sender_name TEXT DEFAULT '',
+    is_self     INTEGER DEFAULT 0,
+    orig_ts     INTEGER DEFAULT 0,
+    text        TEXT DEFAULT '',
+    created_ts  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fav_created ON favorites(created_ts DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS favorite_files (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    fav_id  INTEGER NOT NULL,
+    ord     INTEGER DEFAULT 0,
+    name    TEXT NOT NULL,
+    kind    TEXT DEFAULT 'image',
+    w       INTEGER DEFAULT 0,
+    h       INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_favfile_fav ON favorite_files(fav_id, ord);
 """
 
 
@@ -273,11 +299,19 @@ class Store:
         offset = max(0, int(offset))
         with self._lock:
             rows = self._db.execute(
-                "SELECT * FROM messages WHERE conv=? "
-                "ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?",
+                "SELECT rowid AS rid, * FROM messages WHERE conv=? "
+                "ORDER BY ts DESC, messages.rowid DESC LIMIT ? OFFSET ?",
                 (conv, limit, offset),
             ).fetchall()
         return [dict(r) for r in reversed(rows)]
+
+    def message_by_rid(self, rid: int) -> dict | None:
+        """按消息行号取一条（会话页收藏链接带的就是这个 rid）。"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT rowid AS rid, * FROM messages WHERE rowid=?",
+                (int(rid),)).fetchone()
+        return dict(row) if row else None
 
     def message_count(self, conv: str | None = None) -> int:
         with self._lock:
@@ -542,14 +576,122 @@ class Store:
         return {"openid": str(row["openid"]), "name": str(row["name"] or ""),
                 "conv": str(row["conv"] or ""), "cnt": int(row["cnt"] or 0)}
 
+    # ------------------------------------------------------------ 收藏
+
+    def fav_find(self, msg_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM favorites WHERE msg_id=?", (str(msg_id or ""),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def fav_create(self, msg: dict, text: str) -> int:
+        """新建收藏记录，返回收藏 id；同一条消息（msg_id 唯一）不重复建。"""
+        mid = str(msg.get("msg_id") or "")
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO favorites"
+                "(msg_id,conv,sender_name,is_self,orig_ts,text,created_ts) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (mid, str(msg.get("conv") or ""),
+                 str(msg.get("sender_name") or ""),
+                 1 if msg.get("is_self") else 0,
+                 int(msg.get("ts") or 0), str(text or ""), int(time.time())),
+            )
+            row = self._db.execute(
+                "SELECT id FROM favorites WHERE msg_id=?", (mid,)).fetchone()
+            self._db.commit()
+        return int(row["id"]) if row else 0
+
+    def fav_add_file(self, fav_id: int, ordinal: int, name: str,
+                     kind: str, w: int = 0, h: int = 0) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO favorite_files(fav_id,ord,name,kind,w,h) "
+                "VALUES(?,?,?,?,?,?)",
+                (int(fav_id), int(ordinal), str(name), str(kind or "image"),
+                 int(w or 0), int(h or 0)))
+            self._db.commit()
+
+    def fav_files(self, fav_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM favorite_files WHERE fav_id=? "
+                "ORDER BY ord ASC, id ASC", (int(fav_id),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def fav_get(self, fav_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM favorites WHERE id=?", (int(fav_id),)).fetchone()
+            if not row:
+                return None
+            files = self._db.execute(
+                "SELECT * FROM favorite_files WHERE fav_id=? "
+                "ORDER BY ord ASC, id ASC", (int(fav_id),)).fetchall()
+        out = dict(row)
+        out["files"] = [dict(r) for r in files]
+        return out
+
+    def fav_list(self, limit: int, offset: int = 0) -> list[dict]:
+        """收藏列表，按收藏时间倒序。每条带 files（供列表显示首图/详情）。"""
+        limit = max(1, min(30, int(limit)))
+        offset = max(0, int(offset))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM favorites ORDER BY created_ts DESC, id DESC "
+                "LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+            out: list[dict] = []
+            for r in rows:
+                d = dict(r)
+                fs = self._db.execute(
+                    "SELECT * FROM favorite_files WHERE fav_id=? "
+                    "ORDER BY ord ASC, id ASC", (int(r["id"]),)).fetchall()
+                d["files"] = [dict(x) for x in fs]
+                out.append(d)
+        return out
+
+    def fav_count(self) -> int:
+        with self._lock:
+            return int(self._db.execute(
+                "SELECT COUNT(*) AS n FROM favorites").fetchone()["n"])
+
+    def fav_map(self, msg_ids: list[str]) -> dict[str, int]:
+        """msg_id → 收藏 id。会话页据此显示「已收藏」而不是「收藏」。"""
+        ids = [str(x) for x in (msg_ids or []) if str(x)]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, msg_id FROM favorites WHERE msg_id IN (%s)" % marks,
+                tuple(ids)).fetchall()
+        return {str(r["msg_id"]): int(r["id"]) for r in rows}
+
+    def fav_delete(self, fav_id: int) -> list[str]:
+        """删除收藏记录与文件索引，返回要清理的文件名列表。"""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT name FROM favorite_files WHERE fav_id=?",
+                (int(fav_id),)).fetchall()
+            names = [str(r["name"]) for r in rows]
+            self._db.execute("DELETE FROM favorite_files WHERE fav_id=?",
+                             (int(fav_id),))
+            self._db.execute("DELETE FROM favorites WHERE id=?", (int(fav_id),))
+            self._db.commit()
+        return names
+
     def stats(self) -> dict:
         with self._lock:
             msg = int(self._db.execute(
                 "SELECT COUNT(*) AS n FROM messages").fetchone()["n"])
+            favs = int(self._db.execute(
+                "SELECT COUNT(*) AS n FROM favorites").fetchone()["n"])
         return {
             "messages": msg,
             "conversations": self.conversation_count(),
             "unread": self.unread_total(),
+            "favorites": favs,
             "last_event": self.meta_get("last_event", "-"),
             "self_id": self.meta_get("self_id", ""),
         }

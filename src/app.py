@@ -20,6 +20,11 @@
     GET  /st            发内置表情包（图片消息）
     GET  /e/<码点>.png  emoji 小图
     GET  /i?k=<key>     聊天图片
+    GET  /fav           收藏夹列表
+    GET  /fav/v?id=N    收藏详情（文字快照 + 本地图片）
+    GET  /fav/i?id=N&n=K  收藏图片（服务端本地文件直出）
+    GET  /fav/add?k=<会话>&id=<消息rid>&pg=<页>  收藏一条消息
+    GET  /fav/del?id=N  取消收藏
     GET  /healthz       健康检查（不鉴权）
     POST /auth          校验口令（PRG）
     POST /send          发消息（PRG）
@@ -65,6 +70,7 @@ ST: Store | None = None
 API: botapi.BotAPI | None = None
 WS: botws.BotWS | None = None
 MEDIA: media_mod.Media | None = None
+FAV_DIR: Path | None = None        # 收藏副本目录 data/favorites/
 AUTH_TOKEN = ""
 COOKIE_AUTH = "botauth"
 COOKIE_MAX_AGE = 365 * 86400
@@ -81,7 +87,7 @@ def auth_token(code: str) -> str:
 
 def init(cfg: dict, st: Store, api: botapi.BotAPI) -> None:
     """注入依赖。selftest 用同一入口在线程里起服务，不依赖全局副作用。"""
-    global CFG, ST, API, MEDIA, AUTH_TOKEN
+    global CFG, ST, API, MEDIA, FAV_DIR, AUTH_TOKEN
     CFG, ST, API = cfg, st, api
     AUTH_TOKEN = auth_token(cfg.get("access_code") or "") if cfg.get("access_code") else ""
     render.set_token(AUTH_TOKEN)
@@ -89,6 +95,11 @@ def init(cfg: dict, st: Store, api: botapi.BotAPI) -> None:
     data_dir = Path(str(cfg.get("data_dir") or "")) if cfg.get("data_dir") else (ROOT / "data")
     emo.init(data_dir / "emoji", cfg)
     MEDIA = media_mod.Media(data_dir / "media", cfg)
+    FAV_DIR = data_dir / "favorites"
+    try:
+        FAV_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     if cfg.get("access_code"):
         sys.stderr.write("[auth] 页面口令已启用\n")
     if not config.has_credentials(cfg):
@@ -146,6 +157,56 @@ _ARCH_SWEPT = [0.0]          # 上次清理过期归档的时间戳
 
 def _data_dir() -> str:
     return str(CFG.get("data_dir") or (ROOT / "data"))
+
+
+def _fav_unlink(name: str) -> None:
+    """删收藏副本文件。只认固定命名格式，防路径穿越。"""
+    if FAV_DIR is None:
+        return
+    if not re.match(r"^f\d+-\d+\.jpg$", str(name or "")):
+        return
+    try:
+        (FAV_DIR / name).unlink()
+    except OSError:
+        pass
+
+
+def _fav_copy_files(fav_id: int, keys: list[str]) -> list[dict]:
+    """把已缓存的图片 / 视频首帧复制到 data/favorites/。
+
+    只复制**已缓存**的 200px JPEG：不在这里触发网络下载，收藏请求不卡。
+    未缓存的由页面提示先点开加载。
+    """
+    saved: list[dict] = []
+    if not (ST and MEDIA and FAV_DIR) or not keys:
+        return saved
+    try:
+        FAV_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return saved
+    for idx, key in enumerate(keys):
+        if not key or not MEDIA.have(key):
+            continue
+        info = ST.media_get(key) or {}
+        kind = str(info.get("kind") or "image")
+        try:
+            data = MEDIA.path(key).read_bytes()
+        except OSError:
+            continue
+        if len(data) < 128:
+            continue
+        name = "f%d-%d.jpg" % (int(fav_id), idx)
+        try:
+            (FAV_DIR / name).write_bytes(data)
+        except OSError:
+            continue
+        w, h = MEDIA.size(key)
+        if not (w and h):
+            w, h = int(info.get("w") or 0), int(info.get("h") or 0)
+        ST.fav_add_file(fav_id, idx, name, kind, w, h)
+        saved.append({"ord": idx, "name": name, "kind": kind,
+                      "w": w, "h": h})
+    return saved
 
 
 def _archive_event(name: str, data: dict) -> None:
@@ -625,6 +686,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._sticker_send(qs)
         if path == "/i":
             return self._image(qs)
+        if path == "/fav":
+            return self._fav_home(qs)
+        if path == "/fav/v":
+            return self._fav_view(qs)
+        if path == "/fav/i":
+            return self._fav_image(qs)
+        if path == "/fav/add":
+            return self._fav_add(qs)
+        if path == "/fav/del":
+            return self._fav_del(qs)
         return self._notice("没有这个页面。", code=404)
 
     # ------------------------------------------------------------ 表情与图片
@@ -664,6 +735,107 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self._notice("图片文件读不出来。", back=url_back())
         self._send(200, data, "image/jpeg", cache="max-age=86400")
+
+    # ------------------------------------------------------------ 收藏
+
+    @staticmethod
+    def _int_arg(qs: dict, key: str, default: int = 0) -> int:
+        try:
+            return int(Handler._one(qs, key, str(default)) or default)
+        except (TypeError, ValueError):
+            return default
+
+    def _fav_home(self, qs: dict) -> None:
+        size = max(1, int(CFG.get("fav_page_size") or 6))
+        total = ST.fav_count()
+        pages = max(1, int(math.ceil(total / float(size))))
+        try:
+            page = max(1, min(pages, int(self._one(qs, "pg", "1") or 1)))
+        except ValueError:
+            page = 1
+        favs = ST.fav_list(size, (page - 1) * size)
+        body = render.fav_list_body(CFG, favs, page, pages,
+                                    info=self._one(qs, "n"))
+        self._html(200, "fav", "收藏", body)
+
+    def _fav_view(self, qs: dict) -> None:
+        fid = self._int_arg(qs, "id")
+        fav = ST.fav_get(fid) if (ST and fid > 0) else None
+        if not fav:
+            return self._notice("这条收藏不存在，可能已取消。",
+                                back=render.url("/fav"))
+        body = render.fav_detail_body(CFG, fav)
+        self._html(200, "fav", "收藏", body)
+
+    def _fav_image(self, qs: dict) -> None:
+        """收藏图片出口：直接读 data/favorites/ 本地副本，不碰网络与媒体缓存。"""
+        fid = self._int_arg(qs, "id")
+        n = self._int_arg(qs, "n", -1)
+        if fid <= 0 or n < 0 or ST is None or FAV_DIR is None:
+            return self._send(404, "", "text/plain; charset=utf-8")
+        files = ST.fav_files(fid)
+        hit = next((f for f in files if int(f.get("ord") or 0) == n), None)
+        name = str((hit or {}).get("name") or "")
+        if not re.match(r"^f\d+-\d+\.jpg$", name):
+            return self._send(404, "", "text/plain; charset=utf-8")
+        try:
+            data = (FAV_DIR / name).read_bytes()
+        except OSError:
+            return self._send(404, "", "text/plain; charset=utf-8")
+        self._send(200, data, "image/jpeg", cache="max-age=86400")
+
+    def _fav_add(self, qs: dict) -> None:
+        """从会话页收藏一条消息：文字快照 + 已缓存图片副本 → 本地 favorites。"""
+        k = self._one(qs, "k")
+        if not _CONV_RE.match(k):
+            return self._redirect("/?" + render.Q())
+        try:
+            pg = int(self._one(qs, "pg", "1") or 1)
+        except ValueError:
+            pg = 1
+        rid = self._int_arg(qs, "id")
+        msg = ST.message_by_rid(rid) if (ST and rid > 0) else None
+        if not msg or str(msg.get("conv") or "") != k:
+            return self._redirect("/c?" + render.Q(k=k, e="消息不存在，可能已被清理"))
+        existing = ST.fav_find(str(msg.get("msg_id") or ""))
+        if existing:
+            return self._redirect("/fav/v?" + render.Q(id=existing["id"]))
+        keys = [x for x in str(msg.get("media") or "").split(",") if x]
+        ready: list[tuple[str, str]] = []
+        for key in keys:
+            if MEDIA is None or not MEDIA.have(key):
+                continue
+            info = ST.media_get(key) or {}
+            ready.append((key, str(info.get("kind") or "image")))
+        if keys and not ready:
+            return self._redirect("/c?" + render.Q(
+                k=k, e="图片还没加载，先点开图片或视频首帧再收藏"))
+        n_img = sum(1 for _key, kind in ready if kind != "video")
+        snap = render.drop_pic_placeholders(
+            render.md_plain(str(msg.get("text") or "")), n_img).strip()
+        if not snap:
+            if ready:
+                snap = "[视频]" if n_img == 0 else ""
+            else:
+                snap = "[消息]"
+        fav_id = ST.fav_create(msg, snap)
+        if fav_id <= 0:
+            return self._redirect("/c?" + render.Q(k=k, e="收藏失败"))
+        saved = _fav_copy_files(fav_id, [key for key, _kind in ready])
+        if keys and not saved:
+            for name in ST.fav_delete(fav_id):
+                _fav_unlink(name)
+            return self._redirect("/c?" + render.Q(k=k, e="图片缓存失效，收藏失败"))
+        return self._redirect("/c?" + render.Q(
+            k=k, pg=pg if pg > 1 else None, n="已收藏"))
+
+    def _fav_del(self, qs: dict) -> None:
+        fid = self._int_arg(qs, "id")
+        if fid <= 0 or ST is None or not ST.fav_get(fid):
+            return self._redirect("/fav?" + render.Q(n="这条收藏不存在"))
+        for name in ST.fav_delete(fid):
+            _fav_unlink(name)
+        return self._redirect("/fav?" + render.Q(n="已取消收藏"))
 
     def _emoji_page(self, qs: dict) -> None:
         k = self._one(qs, "k")
@@ -819,6 +991,9 @@ class Handler(BaseHTTPRequestHandler):
                             pic["w"], pic["h"] = w, h
                 pics.append(pic)
             m["pics"] = pics
+        fav_ids = ST.fav_map([str(m.get("msg_id") or "") for m in msgs])
+        for m in msgs:
+            m["fav_id"] = fav_ids.get(str(m.get("msg_id") or ""), 0)
         left, win_total = reply_window(k)
         kind_now, _ = conv_parts(k)
         if left > 0:

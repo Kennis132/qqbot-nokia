@@ -78,6 +78,8 @@ DEFAULTS: dict = {
     # 官方没有历史消息接口，归档是唯一能事后复盘的东西；关掉不影响收发。
     "event_archive": True,
     "event_archive_days": 7,
+    # ---- 消息收藏：收藏时把图片副本存到 data/favorites/，不依赖媒体缓存 ----
+    "fav_page_size": 6,          # 收藏列表每页条数
     # ---- 群内 @ 自动回复（「激活」）----
     # 实测（2026-12-11，真群）：群开了「接收全部消息」后，@ 机器人的消息走
     # GROUP_MESSAGE_CREATE，唯一可靠判据是 mentions[].is_you（@ 别的 bot 时为 False）。
@@ -102,7 +104,7 @@ _INT_KEYS = ("port", "intents", "api_timeout", "hard_timeout", "page_size",
              "image_max_width", "image_quality", "image_max_bytes",
              "image_workers", "images_per_page", "sticker_px",
              "video_max_bytes", "video_timeout",
-             "event_archive_days", "at_reply_cooldown")
+             "event_archive_days", "fav_page_size", "at_reply_cooldown")
 
 _STR_KEYS = ("access_code", "appid", "secret", "api_base", "api_base_fallback",
              "token_url", "data_dir", "title", "host", "at_reply_text",
