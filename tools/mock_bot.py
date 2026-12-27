@@ -338,7 +338,7 @@ def mention(openid: str, name: str = "", *, is_you: bool = False,
 def event(msg_id: str, content: str, *, group: str = "", user: str = "",
           nickname: str = "", ts: str = "", attachments=None,
           mentions=None, bot: bool = False, message_type: int = 0,
-          msg_elements=None) -> dict:
+          msg_elements=None, parallel_message=None) -> dict:
     """构造一条官方的消息事件体。
 
     `mentions` 原样塞进去，用于验证 @ 判据；`bot=True` 模拟群里别的机器人。
@@ -357,6 +357,8 @@ def event(msg_id: str, content: str, *, group: str = "", user: str = "",
     }
     if msg_elements is not None:
         d["msg_elements"] = msg_elements
+    if parallel_message is not None:
+        d["parallel_message"] = parallel_message
     if group:
         d["group_openid"] = group
         d["author"] = {"member_openid": user or "MEMBER_OPENID_0001",

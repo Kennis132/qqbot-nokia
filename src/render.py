@@ -13,7 +13,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 import emoji as emo
-from compat import clip, esc, esc_attr, fmt_time, hard_wrap, url_safe
+from compat import (MAX_TOKEN_RUN, clip, esc, esc_attr, fmt_time,
+                    hard_wrap, url_safe)
 
 HERE = Path(__file__).resolve().parent
 TPL_DIR = HERE / "templates"
@@ -51,10 +52,22 @@ _MD_BOLD2 = re.compile(r"\*\*\*(.+?)\*\*\*", re.S)
 _MD_BOLD1 = re.compile(r"\*\*(.+?)\*\*", re.S)
 _MD_ITALIC = re.compile(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", re.S)
 _MD_IMG2 = re.compile(r"!\[[^\]]*\]\(\s*[^)\s]+\s*\)")
-_MD_LINK = re.compile(r"\[([^\]]+)\]\(\s*[^)\s]+\s*\)")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\(\s*([^)\s]+)\s*\)")
 _MD_QUOTE = re.compile(r"(?m)^\s{0,3}>\s?")
 _MD_HEAD = re.compile(r"(?m)^\s{0,3}#{1,6}\s+")
 _MD_RULE = re.compile(r"(?m)^\s{0,3}([-*_])(?:\s*\1){2,}\s*$")
+
+# 旧库中可能还残留的官方标记（历史入库的事件没剥干净的 face 标签、@ 提及等）。
+# 带换行的 face 标签也要清掉：`[^>]*` 可以跨行，不会把后半截标签留在页面上。
+_LEGACY_MARKUP = re.compile(
+    r"<faceType=[^>]*>|<@!?[0-9A-Za-z_-]+>|<emoji:[^>]*>", re.I)
+
+# 正文里的 http/https 链接。只认 ASCII URL 字符，遇到中文标点/<>/@ 等就停，
+# 这样不会把 `<@openid>` 之类标记吞进链接，也不会把后面的中文句子当成 URL。
+_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.I)
+_URL_FRAG_RE = re.compile(
+    r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$")
 
 
 def md_plain(text: str) -> str:
@@ -68,7 +81,8 @@ def md_plain(text: str) -> str:
         return t
     t = _MD_FENCE.sub("", t)
     t = _MD_IMG2.sub("[图片]", t)
-    t = _MD_LINK.sub(r"\1", t)
+    # markdown 链接降级为「文字 + 原始 URL」，正文渲染时 URL 仍可点开
+    t = _MD_LINK.sub(r"\1 \2", t)
     t = _MD_BOLD2.sub(r"\1", t)
     t = _MD_BOLD1.sub(r"\1", t)
     t = _MD_ITALIC.sub(r"\1", t)
@@ -100,29 +114,109 @@ def drop_pic_placeholders(text: str, n: int) -> str:
     return text
 
 
+def _unwrap_wrapped_urls(text: str) -> str:
+    """把 hard_wrap 折断的 URL 拼回来。
+
+    功能机宽度按 40 字符硬折行，入库时 URL 会被切成每行 40 字符的块。
+    渲染时如果直接链接化，只能得到半截链接；这里识别「行尾正好是 40 字符
+    且包含 http(s)://」的 token，把后续连续的 URL 字符块接回同一行。
+    """
+    lines = (text or "").split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        m = re.search(r"(\S+)$", line)
+        tok = m.group(1) if m else ""
+        low_tok = tok.lower()
+        if ("http://" in low_tok or "https://" in low_tok) \
+                and len(tok) == MAX_TOKEN_RUN:
+            while i < len(lines):
+                nxt = lines[i]
+                if not nxt or nxt[0].isspace():
+                    break
+                mn = re.match(r"^(\S+)(.*)$", nxt)
+                if not mn:
+                    break
+                frag, tail = mn.group(1), mn.group(2)
+                if not _URL_FRAG_RE.match(frag):
+                    break
+                line += frag
+                if len(frag) < MAX_TOKEN_RUN:
+                    if tail.strip():
+                        lines[i] = tail.lstrip()
+                    else:
+                        i += 1
+                    break
+                i += 1
+        out.append(line)
+    return "\n".join(out)
+
+
+def _chunk_html(chunk: str, budget: int, counter: list) -> str:
+    """普通文本块 → HTML：emoji 换成小图片，其余转义。"""
+    out: list[str] = []
+    for is_em, part in emo.split_emoji(chunk or ""):
+        if not is_em:
+            out.append(esc(part).replace("\n", "<br>"))
+            continue
+        if counter[0] >= budget or not emo.enabled():
+            out.append("…")
+            continue
+        data = emo.png(part, _EMOJI_PX)
+        if not data:
+            out.append(esc(part))
+            continue
+        out.append('<img class="em" src="/e/%s.png" width="%d" height="%d" alt="%s">'
+                   % (emo.hexcode(part), _EMOJI_PX, _EMOJI_PX, esc_attr(part)))
+        counter[0] += 1
+    return "".join(out)
+
+
+def _link_label(u: str, limit: int = 30) -> str:
+    """链接文字只显示短一截；完整 URL 放 href，避免长 URL 撑破 240px 版面。"""
+    return u if len(u) <= limit else u[:max(1, limit - 1)] + "…"
+
+
+def _split_url_match(raw: str) -> tuple[str, str]:
+    """切掉 URL 末尾的句读/引号，返回 (url, trail)。"""
+    url = raw
+    while url and url[-1] in ".,;:!?":
+        url = url[:-1]
+    for left, right in ("()", "[]", "{}"):
+        while url.endswith(right) and url.count(right) > url.count(left):
+            url = url[:-1]
+    return url, raw[len(url):]
+
+
 def text_html(text: str, budget: int = 999, used: list | None = None) -> str:
-    """文本 → HTML：emoji 换成小图片，其余转义。
+    """文本 → HTML：链接变 <a>，emoji 换成小图片，其余转义。
 
     budget 是整页剩余可用的 emoji 图片数，used 是跨消息累计的列表（传同一个
     对象进来，函数会把本消息用掉的量加进去）。超预算的部分退化成 `…`，
     避免一页几十张图把 Opera Mini 拖死。
     """
     counter = used if used is not None else [0]
+    # 历史上入库的 face 标签 / 提及标记在显示层也清一次（旧库数据无需迁移）。
+    # 先拼回被硬折行拆断的 URL，再去掉标签：标签可能和 URL 同处一个 40 字 token。
+    text = _LEGACY_MARKUP.sub("", _unwrap_wrapped_urls(text or ""))
     out: list[str] = []
-    for is_em, chunk in emo.split_emoji(text or ""):
-        if not is_em:
-            out.append(esc(chunk).replace("\n", "<br>"))
-            continue
-        if counter[0] >= budget or not emo.enabled():
-            out.append("…")
-            continue
-        data = emo.png(chunk, _EMOJI_PX)
-        if not data:
-            out.append(esc(chunk))
-            continue
-        out.append('<img class="em" src="/e/%s.png" width="%d" height="%d" alt="%s">'
-                   % (emo.hexcode(chunk), _EMOJI_PX, _EMOJI_PX, esc_attr(chunk)))
-        counter[0] += 1
+    pos = 0
+    for m in _URL_RE.finditer(text):
+        if m.start() > pos:
+            out.append(_chunk_html(text[pos:m.start()], budget, counter))
+        url, trail = _split_url_match(m.group(0))
+        if url and len(url) > len("http://"):
+            out.append('<a href="%s">%s</a>' % (
+                url_safe(url), esc(_link_label(url))))
+        else:
+            out.append(_chunk_html(m.group(0), budget, counter))
+        if trail:
+            out.append(_chunk_html(trail, budget, counter))
+        pos = m.end()
+    if pos < len(text):
+        out.append(_chunk_html(text[pos:], budget, counter))
     return "".join(out)
 
 
@@ -314,7 +408,8 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
               pages: int, total: int, err: str = "", info: str = "",
               auto_sec: int = 0, auto_off: bool = False,
               draft: str = "", window_text: str = "",
-              bots: list[dict] | None = None) -> str:
+              bots: list[dict] | None = None,
+              fav_on: bool = False) -> str:
     name = conv.get("name") or conv.get("conv") or "?"
     k = conv.get("conv", "")
     out = [_head(cfg.get("title") or "QQ 机器人", clip(name, 12))]
@@ -326,15 +421,24 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
     if window_text:
         out.append('<div class="dim">%s</div>' % esc(window_text))
     au_kw = {"au": 0} if auto_off else {}
+    fv_kw = {"fv": 1} if fav_on else {}
+    nav_kw = dict(au_kw)
+    nav_kw.update(fv_kw)
+    # 收藏开关：默认关，打开后消息旁才出现「收藏/已收藏」。
+    # 切换时带上 k 与当前页码（以及 au=0），不会丢当前会话/分页位置。
+    out.append('<div class="dim">收藏入口：%s · %s</div>' % (
+        "开" if fav_on else "关",
+        a(url("/c", k=k, pg=page_no, au=0 if auto_off else None,
+              fv=0 if fav_on else 1), "关" if fav_on else "开")))
     if auto_sec and auto_sec > 0:
         if page_no > 1:
             out.append('<div class="dim">翻页浏览时不自动刷新。</div>')
         elif auto_off:
             out.append('<div class="dim">自动刷新：关 · %s</div>' % a(
-                url("/c", k=k, au=1, r=_stamp()), "开"))
+                url("/c", k=k, au=1, r=_stamp(), **fv_kw), "开"))
         else:
             out.append('<div class="dim">自动刷新：开（每 %d 秒）· %s</div>' % (
-                int(auto_sec), a(url("/c", k=k, au=0), "关")))
+                int(auto_sec), a(url("/c", k=k, au=0, **fv_kw), "关")))
     if err:
         out.append('<div class="err">%s</div>' % esc(err))
     if info:
@@ -345,8 +449,6 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
     budget = int(cfg.get("emoji_per_page") or 32)
     per_msg = int(cfg.get("emoji_per_msg") or 8)
     used = [0]
-    shown = 0
-    pic_limit = int(cfg.get("images_per_page") or 6)
     for m in msgs:
         who = "我" if m.get("is_self") else (m.get("sender_name") or "?")
         cls = "me" if m.get("is_self") else ""
@@ -358,10 +460,14 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
         if not pics:
             key = str(m.get("media") or "")
             if key:
-                pics = [{"key": key,
-                         "kind": m.get("pic_kind") or "image",
-                         "ok": m.get("pic_ok"), "w": m.get("pic_w"),
-                         "h": m.get("pic_h")}]
+                for one_key in key.split(","):
+                    one_key = one_key.strip()
+                    if one_key:
+                        pics.append({"key": one_key,
+                                     "kind": m.get("pic_kind") or "image",
+                                     "ok": m.get("pic_ok"),
+                                     "w": m.get("pic_w"),
+                                     "h": m.get("pic_h")})
         # 每条消息里的图片占位与图片一一对应；有图就别再显示 [图片] 文字占位，
         # 否则「图片」两字和图片本身重复。多图（合并转发）每张图消一个占位。
         for p in pics:
@@ -369,24 +475,25 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
                 raw_text = _drop_pic_placeholder(raw_text)
         raw_text = raw_text.strip()
         body = text_html(md_plain(raw_text), budget=remaining, used=used)
-        # 收藏入口：未收藏 → 「收藏」（存到服务端本地）；已收藏 → 「已收藏」进详情
+        # 收藏入口：只在聊天页的收藏开关打开时出现
         rid = int(m.get("rid") or 0)
         fav_id = int(m.get("fav_id") or 0)
         fav_html = ""
-        if fav_id:
-            fav_html = ' · %s' % a(url("/fav/v", id=fav_id), "已收藏")
-        elif rid:
-            fav_html = ' · %s' % a(url("/fav/add", k=k, id=rid, pg=page_no), "收藏")
+        if fav_on:
+            if fav_id:
+                fav_html = ' · %s' % a(url("/fav/v", id=fav_id), "已收藏")
+            elif rid:
+                fav_html = ' · %s' % a(
+                    url("/fav/add", k=k, id=rid, pg=page_no, **fv_kw), "收藏")
         out.append('<div class="msg"><span class="who %s">%s</span> '
                    '<span class="tm">%s</span><span class="t">%s</span><br>'
                    '<div class="tx">%s</div></div>' % (
                        cls, esc(clip(who, 12)),
                        esc(fmt_time(m.get("ts"))), fav_html, body))
+        # 每张图都要输出：旧逻辑只渲染前 images_per_page 张，后面的图和占位
+        # 一起消失，合并转发/长页聊天就会出现空白消息和缺图。
         for p in pics:
             if not isinstance(p, dict):
-                continue
-            shown += 1
-            if shown > pic_limit:
                 continue
             pkey = str(p.get("key") or "")
             if not pkey:
@@ -405,10 +512,12 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
                 out.append('<div class="dim">%s</div>' % a(
                     href, "[视频首帧·点开加载]" if is_vid else "[图片·点开加载]",
                     "nb"))
-    out.append(_pager("/c", page_no, pages, k=k, **au_kw))
+    out.append(_pager("/c", page_no, pages, k=k, **nav_kw))
     # 输入区：value 回填草稿，这样点选的表情不会丢（零 JS 无法直接写进输入框）
     out.append('<form method="post" action="%s">' % url("/send"))
     out.append('<input type="hidden" name="k" value="%s">' % esc(k))
+    if fav_on:
+        out.append('<input type="hidden" name="fv" value="1">')
     # 「@ 谁」选择器：零 JS 只能靠 <select>（Opera Mini 4.4 走系统原生选择框）。
     # 群里不 @ 别的机器人，它们根本不会理你 —— @AL_1S 才会出运势图。
     if bots:
@@ -426,10 +535,10 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
     out.append('<input type="submit" class="btn" value="发送">')
     out.append("</form>")
     out.append('<div class="nav">%s · %s</div>' % (
-        a(url("/em", k=k), "表情", "nb"),
-        a(url("/c", k=k, r=_stamp(), **au_kw), "刷新")))
+        a(url("/em", k=k, **fv_kw), "表情", "nb"),
+        a(url("/c", k=k, r=_stamp(), **nav_kw), "刷新")))
     out.append('<div class="nav">%s · %s</div>' % (
-        a(url("/c", k=k, r=_stamp(), **au_kw), "看新消息"),
+        a(url("/c", k=k, r=_stamp(), **nav_kw), "看新消息"),
         a(url("/"), "会话列表")))
     out.append('<p class="dim">官方不提供历史消息接口，这里只显示接入后收到的消息。</p>')
     if draft:
@@ -440,9 +549,11 @@ def chat_body(cfg: dict, conv: dict, msgs: list[dict], page_no: int,
     return "".join(out)
 
 
-def emoji_body(cfg: dict, conv: dict, wrong: str = "") -> str:
+def emoji_body(cfg: dict, conv: dict, wrong: str = "",
+               fav_on: bool = False) -> str:
     """表情面板：点 emoji 追加进草稿；点表情包直接以图片消息发出。"""
     k = conv.get("conv", "")
+    fv_kw = {"fv": 1} if fav_on else {}
     out = [_head(cfg.get("title") or "QQ 轻聊", "表情")]
     out.append('<div class="sec">%s · 点一下追加到输入框</div>' % esc(
         clip(conv.get("name") or k, 14)))
@@ -452,15 +563,17 @@ def emoji_body(cfg: dict, conv: dict, wrong: str = "") -> str:
         out.append('<div class="err">服务端没装 Pillow 或没有 emoji 字体，'
                    '表情只能用文字显示。</div>')
     for ch in emo.QUICK_EMOJI:
-        out.append(emoji_icon(ch, 22, link=url("/d", k=k, e=emo.hexcode(ch))))
+        out.append(emoji_icon(ch, 22, link=url(
+            "/d", k=k, e=emo.hexcode(ch), **fv_kw)))
     out.append('<div class="sec">表情包 · 点一下作为图片发出</div>')
     px = int(cfg.get("sticker_px") or 128)
     shown = min(96, px)
     for ch in emo.QUICK_EMOJI[:8]:
-        out.append(emoji_icon(ch, shown, link=url("/st", k=k, e=emo.hexcode(ch)),
-                              cls="st"))
+        out.append(emoji_icon(ch, shown, link=url(
+            "/st", k=k, e=emo.hexcode(ch), **fv_kw), cls="st"))
     out.append('<div class="nav">%s · %s</div>' % (
-        a(url("/c", k=k), "回会话", "nb"), a(url("/c", k=k, au=0), "清空草稿并回会话", "nb")))
+        a(url("/c", k=k, **fv_kw), "回会话", "nb"),
+        a(url("/c", k=k, au=0, **fv_kw), "清空草稿并回会话", "nb")))
     out.append('<p class="dim">表情会先存到服务端草稿里，再回填输入框；'
                '发出去后自动清空。</p>')
     return "".join(out)

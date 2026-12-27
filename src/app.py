@@ -116,7 +116,7 @@ def ingest(msg: dict) -> bool:
     conv = str(msg.get("conv") or "")
     media_items = msg.get("media_items") or msg.get("images") or []
     keys: list[str] = []
-    for it in media_items[:8]:
+    for it in media_items:
         if not isinstance(it, dict):
             continue
         # 视频若有封面字段就优先用封面（thumb）；否则下载 mp4 由 ffmpeg 抽首帧
@@ -793,10 +793,13 @@ class Handler(BaseHTTPRequestHandler):
             pg = int(self._one(qs, "pg", "1") or 1)
         except ValueError:
             pg = 1
+        fv_kw = {"fv": 1} if self._one(qs, "fv") == "1" else {}
+        pg_kw = {"pg": pg} if pg > 1 else {}
         rid = self._int_arg(qs, "id")
         msg = ST.message_by_rid(rid) if (ST and rid > 0) else None
         if not msg or str(msg.get("conv") or "") != k:
-            return self._redirect("/c?" + render.Q(k=k, e="消息不存在，可能已被清理"))
+            return self._redirect("/c?" + render.Q(
+                k=k, e="消息不存在，可能已被清理", **fv_kw, **pg_kw))
         existing = ST.fav_find(str(msg.get("msg_id") or ""))
         if existing:
             return self._redirect("/fav/v?" + render.Q(id=existing["id"]))
@@ -809,7 +812,8 @@ class Handler(BaseHTTPRequestHandler):
             ready.append((key, str(info.get("kind") or "image")))
         if keys and not ready:
             return self._redirect("/c?" + render.Q(
-                k=k, e="图片还没加载，先点开图片或视频首帧再收藏"))
+                k=k, e="图片还没加载，先点开图片或视频首帧再收藏",
+                **fv_kw, **pg_kw))
         n_img = sum(1 for _key, kind in ready if kind != "video")
         snap = render.drop_pic_placeholders(
             render.md_plain(str(msg.get("text") or "")), n_img).strip()
@@ -820,14 +824,16 @@ class Handler(BaseHTTPRequestHandler):
                 snap = "[消息]"
         fav_id = ST.fav_create(msg, snap)
         if fav_id <= 0:
-            return self._redirect("/c?" + render.Q(k=k, e="收藏失败"))
+            return self._redirect("/c?" + render.Q(
+                k=k, e="收藏失败", **fv_kw, **pg_kw))
         saved = _fav_copy_files(fav_id, [key for key, _kind in ready])
         if keys and not saved:
             for name in ST.fav_delete(fav_id):
                 _fav_unlink(name)
-            return self._redirect("/c?" + render.Q(k=k, e="图片缓存失效，收藏失败"))
+            return self._redirect("/c?" + render.Q(
+                k=k, e="图片缓存失效，收藏失败", **fv_kw, **pg_kw))
         return self._redirect("/c?" + render.Q(
-            k=k, pg=pg if pg > 1 else None, n="已收藏"))
+            k=k, pg=pg if pg > 1 else None, n="已收藏", **fv_kw))
 
     def _fav_del(self, qs: dict) -> None:
         fid = self._int_arg(qs, "id")
@@ -845,7 +851,8 @@ class Handler(BaseHTTPRequestHandler):
         if not conv.get("name"):
             kind, peer = conv_parts(k)
             conv["name"] = conv_label(kind, peer)
-        body = render.emoji_body(CFG, conv, self._one(qs, "e"))
+        body = render.emoji_body(CFG, conv, self._one(qs, "e"),
+                                 fav_on=self._one(qs, "fv") == "1")
         self._html(200, "emoji", "表情", body)
 
     def _draft_add(self, qs: dict) -> None:
@@ -861,28 +868,33 @@ class Handler(BaseHTTPRequestHandler):
             cur = ST.get_draft(k)
             limit = int(CFG.get("message_limit") or 500)
             ST.set_draft(k, (cur + ch)[:limit])
-        return self._redirect("/c?" + render.Q(k=k, au=0))
+        fv_kw = {"fv": 1} if self._one(qs, "fv") == "1" else {}
+        return self._redirect("/c?" + render.Q(k=k, au=0, **fv_kw))
 
     def _sticker_send(self, qs: dict) -> None:
         """点表情包：本地渲染大图 → 上传换 file_info → 以图片消息发出。"""
         k = self._one(qs, "k")
         if not _CONV_RE.match(k):
             return self._redirect("/?" + render.Q())
+        fv_kw = {"fv": 1} if self._one(qs, "fv") == "1" else {}
         code = self._one(qs, "e")
         try:
             ch = "".join(chr(int(p, 16)) for p in code.split("-")) if code else ""
         except ValueError:
             ch = ""
         if not ch or not emo.contains(ch):
-            return self._redirect("/em?" + render.Q(k=k, e="没认出这个表情"))
+            return self._redirect("/em?" + render.Q(
+                k=k, e="没认出这个表情", **fv_kw))
         px = int(CFG.get("sticker_px") or 128)
         data = emo.render_sticker(ch, px, int(CFG.get("image_quality") or 62) + 10)
         if not data:
-            return self._redirect("/em?" + render.Q(k=k, e="服务端渲染失败"))
+            return self._redirect("/em?" + render.Q(
+                k=k, e="服务端渲染失败", **fv_kw))
         t0 = int(time.time())            # 同 _send_msg：用开始时刻，别用往返结束时刻
         ok, err = self._deliver_media(k, data)
         if not ok:
-            return self._redirect("/em?" + render.Q(k=k, e=err or "发送失败"))
+            return self._redirect("/em?" + render.Q(
+                k=k, e=err or "发送失败", **fv_kw))
         key = media_mod.key_for("sticker:%s:%d" % (ch, px))
         if MEDIA is not None:
             try:
@@ -900,7 +912,8 @@ class Handler(BaseHTTPRequestHandler):
             "sender_id": "bot", "sender_name": "我", "is_self": 1,
             "text": "[图片]", "media": key, "ts": sent_ts(t0),
         }, unread_delta=0)
-        return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))
+        return self._redirect("/c?" + render.Q(
+            k=k, r=int(time.time()) % 100000, **fv_kw))
 
     # ------------------------------------------------------------ 发送（核心）
 
@@ -969,26 +982,22 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             page = 1
         msgs = ST.messages(k, size, (page - 1) * size)
-        pic_limit = int(CFG.get("images_per_page") or 6)
-        seen_pics = 0
         for m in msgs:
             keys = [x for x in str(m.get("media") or "").split(",") if x]
             if not keys:
                 continue
             pics: list[dict] = []
             for key in keys:
-                seen_pics += 1
                 info = ST.media_get(key) if ST else None
                 pic = {"key": key,
                        "kind": str((info or {}).get("kind") or "image"),
                        "ok": 0}
-                if seen_pics <= pic_limit:
-                    have = bool(MEDIA and MEDIA.have(key))
-                    pic["ok"] = 1 if have else 0
-                    if have:
-                        w, h = MEDIA.size(key)
-                        if w and h:
-                            pic["w"], pic["h"] = w, h
+                have = bool(MEDIA and MEDIA.have(key))
+                pic["ok"] = 1 if have else 0
+                if have:
+                    w, h = MEDIA.size(key)
+                    if w and h:
+                        pic["w"], pic["h"] = w, h
                 pics.append(pic)
             m["pics"] = pics
         fav_ids = ST.fav_map([str(m.get("msg_id") or "") for m in msgs])
@@ -1007,10 +1016,13 @@ class Handler(BaseHTTPRequestHandler):
         else:
             window_text = "对方还没发过消息，只能等 ta 先发"
         auto_off = self._one(qs, "au") == "0"
+        fav_on = self._one(qs, "fv") == "1"
+        fv_kw = {"fv": 1} if fav_on else {}
         auto_sec = int(CFG.get("auto_refresh_sec") or 0)
         refresh = None
         if auto_sec > 0 and not auto_off and page == 1:
-            refresh = (auto_sec, "/c?" + render.Q(k=k, pg=1, r=render.stamp()))
+            refresh = (auto_sec, "/c?" + render.Q(
+                k=k, pg=1, r=render.stamp(), **fv_kw))
         body = render.chat_body(CFG, conv, msgs, page, pages, total,
                                 err=self._one(qs, "e"),
                                 info=self._one(qs, "n"),
@@ -1018,7 +1030,8 @@ class Handler(BaseHTTPRequestHandler):
                                 draft=ST.get_draft(k), window_text=window_text,
                                 bots=(ST.bots(k) if (
                                     conv.get("kind") == "group"
-                                    and CFG.get("bot_at", True)) else []))
+                                    and CFG.get("bot_at", True)) else []),
+                                fav_on=fav_on)
         self._html(200, "chat", (conv.get("name") or "会话"), body, refresh=refresh)
 
     def _peers(self, qs: dict) -> None:
@@ -1085,9 +1098,10 @@ class Handler(BaseHTTPRequestHandler):
         k = str(form.get("k") or "")
         if not _CONV_RE.match(k):
             return self._redirect("/?" + render.Q())
+        fv_kw = {"fv": 1} if str(form.get("fv") or "") == "1" else {}
         text = compat.clean_text(form.get("text"))[:int(CFG.get("message_limit") or 500)]
         if not text:
-            return self._redirect("/c?" + render.Q(k=k, e="消息是空的"))
+            return self._redirect("/c?" + render.Q(k=k, e="消息是空的", **fv_kw))
         # 入库时间用「开始发送」的时刻，不用往返结束后的时刻。
         # 发送最坏要走三级降级、好几次 HTTP（实测 3 秒以上），用结束时刻会把
         # 我这条推到「对方刚回的几条」后面，页面就成了「它先说、我才说」。
@@ -1101,12 +1115,13 @@ class Handler(BaseHTTPRequestHandler):
             # 不校验就等于让任何人拿这个 bot 去 @ 任意 openid。
             bot = ST.bot_get(at_openid) if (ST and CFG.get("bot_at", True)) else {}
             if not bot:
-                return self._redirect("/c?" + render.Q(k=k, e="这个机器人不在名册里"))
+                return self._redirect("/c?" + render.Q(
+                    k=k, e="这个机器人不在名册里", **fv_kw))
             at_name = bot.get("name") or ("bot" + at_openid[-4:])
             shown = ("@%s %s" % (at_name, text))[:int(CFG.get("message_limit") or 500)]
         ok, err = self._deliver_text(k, text, at_openid=at_openid)
         if not ok:
-            return self._redirect("/c?" + render.Q(k=k, e=err))
+            return self._redirect("/c?" + render.Q(k=k, e=err, **fv_kw))
         kind, peer = conv_parts(k)
         ST.put_message({
             "msg_id": "local-%d-%s" % (int(time.time() * 1000), secrets.token_hex(3)),
@@ -1116,7 +1131,8 @@ class Handler(BaseHTTPRequestHandler):
             "text": compat.hard_wrap(shown), "ts": sent_ts(t0),
         }, unread_delta=0)
         ST.clear_draft(k)
-        return self._redirect("/c?" + render.Q(k=k, r=int(time.time()) % 100000))
+        return self._redirect("/c?" + render.Q(
+            k=k, r=int(time.time()) % 100000, **fv_kw))
 
 
 def make_server(host: str, port: int, cfg: dict, st: Store,

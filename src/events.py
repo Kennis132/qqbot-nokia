@@ -27,6 +27,9 @@ from compat import clean_text, hard_wrap
 _MENTION = re.compile(r"<@!?[0-9A-Za-z_-]+>")
 # 部分客户端会塞 <emoji:xx> 之类的占位
 _EMOJI_TAG = re.compile(r"<emoji:[^>]*>")
+# QQ 小表情的原始标签（实测群事件里出现 <faceType=6,faceId="0",ext="...">）。
+# 它不是正文，功能机上会原样显示成一串乱码，必须在入库/渲染前去掉。
+_FACE_TAG = re.compile(r"<faceType=[^>]*>", re.I)
 
 _IMG_TYPES = ("image/",)
 # markdown 图片：![alt](url) —— 群里别的机器人（实测 AL_1S）用 markdown 回图，
@@ -71,8 +74,8 @@ def parse_ts(raw) -> int:
 
 
 def clean_content(text: str) -> str:
-    """去掉 @ 标记与 emoji 占位标签，保留正文与正文里的 Unicode emoji。"""
-    t = _MENTION.sub("", _EMOJI_TAG.sub("", text or ""))
+    """去掉 @ 标记、emoji 占位与 QQ face 标签，保留正文与 Unicode emoji。"""
+    t = _MENTION.sub("", _EMOJI_TAG.sub("", _FACE_TAG.sub("", text or "")))
     return clean_text(t)
 
 
@@ -199,8 +202,13 @@ def _collect_elements(items, depth: int = 0) -> tuple[list[str], list[dict]]:
     for el in items:
         if not isinstance(el, dict):
             continue
+        el_raw = str(el.get("content") or "")
+        # 元素正文里的 markdown 图片也抽出来（别的机器人引用/转发时常见）
+        for url in _MD_IMG.findall(el_raw):
+            if all(a.get("url") != url for a in atts):
+                atts.append({"url": url, "kind": "image", "name": ""})
         content, inline = _scan_template_attachments(
-            clean_content(str(el.get("content") or "")))
+            clean_content(_MD_IMG.sub(" ", el_raw)))
         atts.extend(inline)
         atts.extend(classify_attachments(el.get("attachments")))
         _append_text(texts, content)
@@ -210,7 +218,30 @@ def _collect_elements(items, depth: int = 0) -> tuple[list[str], list[dict]]:
             for t in n_texts:
                 _append_text(texts, t)
             atts.extend(n_atts)
+        # 元素里偶尔还嵌一层 parallel_message（与顶层同构，含 msg_nodes）
+        pm = el.get("parallel_message")
+        if isinstance(pm, dict):
+            p_texts, p_atts = _collect_parallel(pm, depth + 1)
+            for t in p_texts:
+                _append_text(texts, t)
+            atts.extend(p_atts)
     return texts, atts
+
+
+def _collect_parallel(pm, depth: int = 0) -> tuple[list[str], list[dict]]:
+    """解析 parallel_message（官方引用/合并转发的并行消息体，节点在 msg_nodes）。
+
+    实测 2026-12-25 的 103 引用事件：同一段被引正文既出现在
+    msg_elements[0].content，也出现在 parallel_message.msg_nodes[0].content；
+    `_append_text` 会按包含关系去重，不会显示两遍。只认 msg_elements 时，
+    如果某类事件把内容只放在 parallel_message 里就会整条丢失。
+    """
+    if not isinstance(pm, dict) or depth > 5:
+        return [], []
+    nodes = pm.get("msg_nodes")
+    if not isinstance(nodes, list) or not nodes:
+        return [], []
+    return _collect_elements(nodes, depth)
 
 
 def _join_texts(a: str, b: str) -> str:
@@ -330,8 +361,13 @@ def parse_event(name: str, data: dict, text_limit: int = 500,
             all_atts.append({"url": url, "kind": "image", "name": ""})
     text = _MD_IMG.sub(" ", text)
 
-    # 合并转发 / 引用消息：内容在 msg_elements（递归），可能含模板文本与附件
+    # 合并转发 / 引用消息：内容在 msg_elements（递归）或 parallel_message 的
+    # msg_nodes 里，可能含模板文本与附件。两处都要取，再按文本去重。
     elem_texts, elem_atts = _collect_elements(data.get("msg_elements"))
+    p_texts, p_atts = _collect_parallel(data.get("parallel_message"))
+    for t in p_texts:
+        _append_text(elem_texts, t)
+    elem_atts = _merge_atts(elem_atts, p_atts)
     all_atts = _merge_atts(all_atts, elem_atts)
     elem_text = _tidy_template("\n".join(elem_texts))
     if elem_text:
@@ -340,8 +376,11 @@ def parse_event(name: str, data: dict, text_limit: int = 500,
             if "聊天记录" not in text[:30]:
                 text = "[聊天记录]\n" + text
         elif mtype == 103:
-            # 引用：先显示回复正文，再附被引用内容；没正文时直接显示引用
-            if text and elem_text not in text:
+            # 引用：先显示回复正文，再附被引用内容；没正文时也要标明这是引用
+            # （实测 103 可能只有 face 标签 + 被引内容，face 去掉后正文为空）。
+            if not text.strip():
+                text = "[引用] " + elem_text
+            elif elem_text not in text:
                 text = text + "\n[引用] " + elem_text
             else:
                 text = _join_texts(text, elem_text)

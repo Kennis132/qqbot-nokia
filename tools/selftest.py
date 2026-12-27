@@ -847,11 +847,34 @@ def main() -> int:
               all(rid_of.get(x) for x in ("FAVIMG1", "FAVTXT1", "FAVVID1")),
               str(rid_of))
 
-        # 会话页出现「收藏」入口
+        # 会话页默认不出现「收藏」入口；打开收藏开关后才出现
         s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV + "&au=0")
+        offchat = txt(b)
+        check("收藏开关默认关：消息旁不出现收藏入口",
+              s == 200 and "/fav/add" not in offchat
+              and "收藏入口：关" in offchat and "fv=1" in offchat,
+              offchat[:300])
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV
+                          + "&au=0&fv=1")
         favchat = txt(b)
         check("会话页每条消息带收藏入口",
-              s == 200 and favchat.count("/fav/add") >= 5, favchat[:200])
+              s == 200 and favchat.count("/fav/add") >= 5
+              and "收藏入口：开" in favchat and "fv=0" in favchat,
+              favchat[:300])
+        check("收藏开关链接保留当前会话与页码",
+              ("/c?" in favchat) and ("k=" + FCONV) in favchat
+              and "pg=1" in favchat, favchat[:300])
+        # 切到第 2 页再开关，链接必须带 pg=2 且保留 k
+        old_ps = cfg.get("page_size")
+        cfg["page_size"] = 2
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV
+                          + "&pg=2&fv=1")
+        page2chat = txt(b)
+        cfg["page_size"] = old_ps
+        check("收藏开关切换不丢分页位置（pg=2 保留）",
+              s == 200 and ("pg=2" in page2chat)
+              and ("/c?" in page2chat and ("k=" + FCONV) in page2chat),
+              page2chat[:300])
         audit_page("带收藏入口的会话页", b, cfg["max_page_bytes"])
 
         # 收藏图片消息：副本文件落到 data/favorites/
@@ -892,8 +915,9 @@ def main() -> int:
               len(list(app.FAV_DIR.glob("f%d-*.jpg" % img_id))) == 1,
               str(list(app.FAV_DIR.glob("f%d-*.jpg" % img_id))))
 
-        # 会话页已收藏标记
-        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV + "&au=0")
+        # 会话页已收藏标记（收藏开关打开时）
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV
+                          + "&au=0&fv=1")
         favchat2 = txt(b)
         check("已收藏消息显示「已收藏」并链到详情",
               "/fav/v?" in favchat2 and ("id=%d" % img_id) in favchat2
@@ -1061,7 +1085,8 @@ def main() -> int:
         check("取消不存在的收藏不报错（302 提示）",
               s == 302 and "不存在" in urllib.parse.unquote(h.get("Location", "")),
               h.get("Location", "")[:80])
-        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV + "&au=0")
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + FCONV
+                          + "&au=0&fv=1")
         after_del = txt(b)
         check("取消收藏后会话页恢复「收藏」入口（其余已收藏不变）",
               after_del.count("/fav/add") == 2
@@ -1069,6 +1094,151 @@ def main() -> int:
 
         s, h, b = request("GET", BASE + "/s" + Q)
         check("状态页显示收藏数", "收藏数" in txt(b), txt(b)[:160])
+
+    # ============================================================ J 转发修复 / 链接 / 无上限图片
+    print("\n[J] 事件解析修复、正文链接与多图渲染")
+    try:
+        import io
+        from PIL import Image
+        _b = io.BytesIO()
+        Image.new("RGB", (64, 48), (20, 90, 200)).save(_b, "JPEG")
+        jpg_j = _b.getvalue()
+    except Exception:                                    # noqa: BLE001
+        jpg_j = b""
+
+    # face 标签（含跨行拆断的）不能出现在正文/页面
+    ev_face = mock_bot.event(
+        "FACE1", '<faceType=6,faceId="0",ext="eyJ0ZXh0IjoiIn0="> 你好',
+        group="G_FIX", user="U_FIX", nickname="甲")
+    pf = events.parse_event("GROUP_MESSAGE_CREATE", ev_face)
+    check("QQ face 标签从正文剥离",
+          bool(pf) and "faceType" not in pf["text"] and "你好" in pf["text"],
+          str(pf and pf["text"])[:100])
+    broken_face = render.text_html(
+        '<faceType=6,faceId="0",ext="eyJ0ZXh0Ijoi\nIn0=">\n[引用] 内容')
+    check("旧库跨行 face 标签在渲染层也被剥离",
+          "faceType" not in broken_face and "In0=" not in broken_face
+          and "内容" in broken_face, broken_face[:120])
+
+    # 103 引用：只有 face 标签、没有回复正文时也要保留 [引用] 与被引内容
+    ev_q0 = mock_bot.event(
+        "QUOTE0", '<faceType=6,faceId="0",ext="eyJ0ZXh0IjoiIn0=">',
+        group="G_FIX", user="U_FIX", nickname="甲", message_type=103,
+        msg_elements=[{"message_type": 103, "content": "被引用的原话"}])
+    q0 = events.parse_event("GROUP_MESSAGE_CREATE", ev_q0)
+    check("103 无正文时仍显示 [引用] 与被引内容",
+          bool(q0) and "[引用] 被引用的原话" in q0["text"]
+          and "faceType" not in q0["text"], str(q0 and q0["text"])[:100])
+
+    # parallel_message.msg_nodes 里只有内容时也不能丢（旧代码只读 msg_elements）
+    ev_pm = mock_bot.event(
+        "PARA1", "回复正文", group="G_FIX", user="U_FIX", nickname="甲",
+        message_type=103,
+        parallel_message={"msg_nodes": [
+            {"content": "并行消息里的原话", "attachments": []}]})
+    pm_ev = events.parse_event("GROUP_MESSAGE_CREATE", ev_pm)
+    check("parallel_message.msg_nodes 的内容被取出",
+          bool(pm_ev) and "并行消息里的原话" in pm_ev["text"]
+          and "[引用]" in pm_ev["text"], str(pm_ev and pm_ev["text"])[:100])
+    # 同一段内容两边都有时不能重复两遍
+    ev_pm2 = mock_bot.event(
+        "PARA2", "回复正文", group="G_FIX", user="U_FIX", nickname="甲",
+        message_type=103,
+        msg_elements=[{"message_type": 103, "content": "同一段被引"}],
+        parallel_message={"msg_nodes": [{"content": "同一段被引"}]})
+    pm2 = events.parse_event("GROUP_MESSAGE_CREATE", ev_pm2)
+    check("msg_elements 与 parallel_message 重复内容只显示一次",
+          bool(pm2) and pm2["text"].count("同一段被引") == 1,
+          str(pm2 and pm2["text"])[:120])
+
+    # 10 张图的合并转发：入库不再截断到 8 个 key
+    atts10 = [{"content_type": "image/jpeg", "filename": "%d.jpg" % i,
+               "url": "https://example.invalid/multi/%d.jpg" % i}
+              for i in range(10)]
+    ev_m10 = mock_bot.event(
+        "MULTI10", "", group="G_FIX", user="U_FIX", nickname="甲",
+        message_type=102, attachments=atts10)
+    m10 = events.parse_event("GROUP_MESSAGE_CREATE", ev_m10,
+                             forward_limit=1200)
+    app.ingest(m10)
+    row10 = next((m for m in st.messages("g:G_FIX", 20)
+                  if m.get("msg_id") == "MULTI10"), None)
+    keys10 = [x for x in str((row10 or {}).get("media") or "").split(",") if x]
+    check("合并转发超过 8 张图时全部入库（不截断）",
+          len(keys10) == 10 and len(set(keys10)) == 10,
+          "len=%d" % len(keys10))
+
+    # 渲染不再只显示前 images_per_page=6 张图
+    if jpg_j and M:
+        LIMG = "g:LINK00000000000000000000000000"
+        limg_keys = []
+        for i in range(8):
+            ku = "https://example.invalid/pageimg/%d.jpg" % i
+            kk = media_mod.key_for(ku)
+            M.path(kk).write_bytes(jpg_j)
+            st.media_register(kk, ku, "image")
+            st.media_mark(kk, "ok", 64, 48)
+            limg_keys.append(kk)
+        st.put_message({
+            "msg_id": "LINKIMG8", "conv": LIMG, "kind": "group",
+            "peer": LIMG[2:], "sender_name": "甲", "sender_id": "U_L",
+            "text": "[图片]" * 8, "media": ",".join(limg_keys),
+            "ts": int(time.time())}, unread_delta=0)
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + LIMG + "&au=0")
+        bigpage = txt(b)
+        check("同一页超过 images_per_page 张图也全部渲染",
+              s == 200 and bigpage.count('<img class="pic"') == 8
+              and "点开加载" not in bigpage, bigpage[:200])
+        check("多图占位全部替换不残留 [图片]",
+              "[图片]" not in bigpage, bigpage[:200])
+        audit_page("8 张图会话页", b, cfg["max_page_bytes"])
+
+    # 正文链接：可点击、长 URL 截断显示但 href 完整、& 保持裸符号
+    URL1 = "https://example.com/a?x=1&y=2"
+    lh = render.text_html("看 " + URL1 + " 结束")
+    check("正文 http(s) 链接渲染为可点击 <a>",
+          ('<a href="' + URL1 + '">') in lh and "</a>" in lh
+          and "结束" in lh, lh[:200])
+    long_url = ("https://example.com/" + "a" * 90
+                + "?q=1&z=2")
+    lh2 = render.text_html("长链接 " + long_url + " 完")
+    check("长 URL 显示截断但 href 完整（不撑坏版面）",
+          ('<a href="' + long_url + '">') in lh2
+          and "…</a>" in lh2 and " " + long_url + " " not in lh2,
+          lh2[:200])
+    # 40 字符硬折行折断的 URL 要拼回来（真实归档 row 108 的形态）
+    wrapped = ("【“可杀人是不对的”】https://www.bilibili.com/vide\n"
+               "o/BV1pXm2zgEYk?vd_source=61b6b9a01fc45ed\n"
+               "1f94e4a08b6f6ee1e")
+    lh3 = render.text_html(wrapped)
+    check("硬折行折断的 URL 拼接后仍是完整链接",
+          'href="https://www.bilibili.com/video/BV1pXm2zgEYk?'
+          'vd_source=61b6b9a01fc45ed1f94e4a08b6f6ee1e"' in lh3,
+          lh3[:220])
+    lh4 = render.text_html("<@BOT_OPENID_SELF_0001> 你好 https://example.com/x")
+    check("链接渲染不把 <@openid> 提及吞进链接",
+          "BOT_OPENID_SELF_0001" not in lh4
+          and '<a href="https://example.com/x">' in lh4, lh4[:160])
+    mdlink = render.text_html(render.md_plain("[文字](https://example.com/m)"))
+    check("markdown 链接降级后 URL 仍可点击",
+          '<a href="https://example.com/m">' in mdlink
+          and "文字" in mdlink, mdlink[:160])
+    # 带链接的消息页面 + 分页参数不受影响
+    if jpg_j and M:
+        LKCONV = "g:LINK00000000000000000000000000"
+        st.put_message({
+            "msg_id": "LINKMSG1", "conv": LKCONV, "kind": "group",
+            "peer": LKCONV[2:], "sender_name": "乙", "sender_id": "U_L",
+            "text": ("看 " + long_url)[:500], "ts": int(time.time())},
+            unread_delta=0)
+        s, h, b = request("GET", BASE + "/c" + Q + "&k=" + LKCONV
+                          + "&au=0&fv=1")
+        linkpage = txt(b)
+        check("会话页带链接渲染且刷新/分页参数仍完整",
+              s == 200 and ('<a href="' + long_url + '">') in linkpage
+              and ("k=" + LKCONV) in linkpage
+              and "r=" in linkpage, linkpage[:200])
+        audit_page("带链接的会话页", b, cfg["max_page_bytes"])
 
     # ============================================================ G 记录顺序
     # 实测踩过的错位：同一秒内「我发的」和「对方刚发的」都 ts 相同，
